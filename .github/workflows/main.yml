@@ -46,11 +46,11 @@ jobs:
       - name: Build Web App & Initialize Capacitor Android
         run: |
           set -e
-          npm install
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
 
           if [ ! -f "./gradlew" ] && [ ! -f "./android/gradlew" ]; then
-            npm install @capacitor/core @capacitor/cli @capacitor/android
+            npm install --legacy-peer-deps --no-audit --no-fund @capacitor/core @capacitor/cli @capacitor/android
             if [ ! -f "capacitor.config.json" ] && [ ! -f "capacitor.config.ts" ]; then
               npx cap init "Premkori" "com.premkori.app" --web-dir=dist
             fi
