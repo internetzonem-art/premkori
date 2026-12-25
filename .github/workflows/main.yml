@@ -30,7 +30,7 @@ jobs:
       - name: Copy web assets to Capacitor
         run: npx cap sync
 
-      - name: Build Android APK
+      - name: PREMKORO
         run: |
           cd android
           ./gradlew assembleDebug
