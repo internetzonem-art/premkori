@@ -44,18 +44,38 @@ jobs:
           ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
         run: |
           set -e
+          echo "=== Checking repository structure ==="
+          ls -la
+          find . -maxdepth 3 -name "gradlew" -o -name "build.gradle*"
+
+          GRADLE_DIR=""
           if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleDebug --no-daemon
+            GRADLE_DIR="."
           elif [ -f "./android/gradlew" ]; then
-            cd android
-            chmod +x ./gradlew
-            ./gradlew assembleDebug --no-daemon
-          else
-            echo "gradlew not found in root or android/ folder!"
-            ls -la
+            GRADLE_DIR="./android"
+          fi
+
+          if [ -z "$GRADLE_DIR" ]; then
+            echo "ERROR: No gradlew found. Checking if this is a Capacitor/Node project..."
+            if [ -f "package.json" ] && grep -q "@capacitor/android" package.json; then
+              npm ci || npm install
+              npm run build || true
+              npx cap add android || true
+              if [ -f "./android/gradlew" ]; then
+                GRADLE_DIR="./android"
+              fi
+            fi
+          fi
+
+          if [ -z "$GRADLE_DIR" ]; then
+            echo "ERROR: Still no gradlew found. Commit an Android project with gradlew (or android/gradlew) to build an APK."
             exit 1
           fi
+
+          echo "Using Gradle project at: $GRADLE_DIR"
+          cd "$GRADLE_DIR"
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
