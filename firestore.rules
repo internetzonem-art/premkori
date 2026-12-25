@@ -1,0 +1,236 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===== Hardened Global Primitives =====
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    // Admin email check lives strictly in backend Firestore rules (never shipped to client bundle)
+    function isBootstrapAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'internetzone.m@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // ===== Validation Blueprints (Synced verbatim with firebase-blueprint.json) =====
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['role', 'displayName', 'createdAt']) &&
+        data.keys().hasOnly(['role', 'displayName', 'createdAt']) &&
+        data.role == 'admin' &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCloudUser(data) {
+      return data.keys().hasAll(['userId', 'name', 'username', 'isActive', 'isOnline', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'name', 'username', 'mobile', 'avatarUrl', 'isActive', 'isOnline', 'lastSeen', 'updatedAt']) &&
+        data.userId is string && data.userId.size() >= 3 && data.userId.size() <= 40 && data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.username is string && data.username.size() >= 2 && data.username.size() <= 32 && data.username.matches('^[a-zA-Z0-9_\\.]+$') &&
+        (!('mobile' in data) || (data.mobile is string && data.mobile.size() <= 24)) &&
+        (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 500)) &&
+        (!('lastSeen' in data) || (data.lastSeen is string && data.lastSeen.size() <= 40)) &&
+        data.isActive is bool &&
+        data.isOnline is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCloudMessage(data) {
+      return data.keys().hasAll(['messageId', 'conversationId', 'senderId', 'receiverId', 'text', 'isDeleted', 'sentAt', 'updatedAt']) &&
+        data.keys().hasOnly(['messageId', 'conversationId', 'senderId', 'receiverId', 'text', 'isDeleted', 'deletedBy', 'deletedAt', 'sentAt', 'updatedAt']) &&
+        data.messageId is string && data.messageId.size() >= 3 && data.messageId.size() <= 80 && data.messageId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.conversationId is string && data.conversationId.size() >= 3 && data.conversationId.size() <= 100 && data.conversationId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.senderId is string && data.senderId.size() >= 3 && data.senderId.size() <= 40 && data.senderId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.receiverId is string && data.receiverId.size() >= 3 && data.receiverId.size() <= 40 && data.receiverId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.text is string && data.text.size() <= 2000 &&
+        data.isDeleted is bool &&
+        (!('deletedBy' in data) || (data.deletedBy is string && data.deletedBy.size() <= 40)) &&
+        (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 40)) &&
+        data.sentAt is string && data.sentAt.size() <= 40 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCloudCallLog(data) {
+      return data.keys().hasAll(['callId', 'callerId', 'calleeId', 'callType', 'status', 'durationSec', 'startedAt', 'updatedAt']) &&
+        data.keys().hasOnly(['callId', 'callerId', 'calleeId', 'callType', 'status', 'durationSec', 'startedAt', 'updatedAt']) &&
+        data.callId is string && data.callId.size() >= 3 && data.callId.size() <= 80 && data.callId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.callerId is string && data.callerId.size() >= 3 && data.callerId.size() <= 40 && data.callerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.calleeId is string && data.calleeId.size() >= 3 && data.calleeId.size() <= 40 && data.calleeId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.callType in ['voice', 'video'] &&
+        data.status in ['ringing', 'answered', 'missed', 'rejected', 'ended'] &&
+        data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 86400 &&
+        data.startedAt is string && data.startedAt.size() <= 40 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCloudActivity(data) {
+      return data.keys().hasAll(['activityId', 'actorId', 'eventType', 'summary', 'createdAt']) &&
+        data.keys().hasOnly(['activityId', 'actorId', 'eventType', 'summary', 'createdAt']) &&
+        data.activityId is string && data.activityId.size() >= 3 && data.activityId.size() <= 80 && data.activityId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.actorId is string && data.actorId.size() >= 1 && data.actorId.size() <= 40 &&
+        data.eventType in [
+          'login',
+          'logout',
+          'login_failed',
+          'profile_updated',
+          'message_sent',
+          'message_deleted',
+          'call_started',
+          'call_ended',
+          'call_missed',
+          'user_created',
+          'user_updated',
+          'user_deleted',
+          'settings_updated'
+        ] &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAppSettings(data) {
+      return data.keys().hasAll(['allowNameChange', 'allowMobileChange', 'allowMessageDelete', 'allowAvatarChange', 'updatedAt']) &&
+        data.keys().hasOnly(['allowNameChange', 'allowMobileChange', 'allowMessageDelete', 'allowAvatarChange', 'updatedAt']) &&
+        data.allowNameChange is bool &&
+        data.allowMobileChange is bool &&
+        data.allowMessageDelete is bool &&
+        data.allowAvatarChange is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    // ===== Collection Rules (Strictly Admin-Gated for PII & Audit Protection) =====
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isBootstrapAdmin() || (isVerifiedUser() && request.auth.uid == adminUid));
+      allow list: if isBootstrapAdmin();
+      allow create: if isValidId(adminUid) &&
+        isBootstrapAdmin() &&
+        adminUid == request.auth.uid &&
+        isValidAdminRecord(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(adminUid) &&
+        isBootstrapAdmin() &&
+        isValidAdminRecord(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName']);
+      allow delete: if false;
+    }
+
+    match /cloud_users/{userId} {
+      allow get: if isValidId(userId) && isAdmin();
+      allow list: if isAdmin() && resource.data.userId is string;
+      allow create: if isValidId(userId) &&
+        isValidCloudUser(incoming()) &&
+        incoming().userId == userId &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isValidId(userId) &&
+        isValidCloudUser(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'mobile', 'avatarUrl', 'isActive', 'isOnline', 'lastSeen', 'updatedAt']) &&
+        isAdmin();
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /cloud_messages/{messageId} {
+      allow get: if isValidId(messageId) && isAdmin();
+      allow list: if isAdmin() && resource.data.conversationId is string;
+      allow create: if isValidId(messageId) &&
+        isValidCloudMessage(incoming()) &&
+        incoming().messageId == messageId &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isValidId(messageId) &&
+        isValidCloudMessage(incoming()) &&
+        incoming().messageId == existing().messageId &&
+        incoming().conversationId == existing().conversationId &&
+        incoming().senderId == existing().senderId &&
+        incoming().receiverId == existing().receiverId &&
+        incoming().sentAt == existing().sentAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['text', 'isDeleted', 'deletedBy', 'deletedAt', 'updatedAt']) &&
+        isAdmin();
+      allow delete: if isValidId(messageId) && isAdmin();
+    }
+
+    match /cloud_calls/{callId} {
+      allow get: if isValidId(callId) && isAdmin();
+      allow list: if isAdmin() && resource.data.callerId is string;
+      allow create: if isValidId(callId) &&
+        isValidCloudCallLog(incoming()) &&
+        incoming().callId == callId &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isValidId(callId) &&
+        isValidCloudCallLog(incoming()) &&
+        incoming().callId == existing().callId &&
+        incoming().callerId == existing().callerId &&
+        incoming().calleeId == existing().calleeId &&
+        incoming().startedAt == existing().startedAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'durationSec', 'updatedAt']) &&
+        isAdmin();
+      allow delete: if isValidId(callId) && isAdmin();
+    }
+
+    match /cloud_activities/{activityId} {
+      allow get: if isValidId(activityId) && isAdmin();
+      allow list: if isAdmin() && resource.data.eventType is string;
+      allow create: if isValidId(activityId) &&
+        isValidCloudActivity(incoming()) &&
+        incoming().activityId == activityId &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+      allow update: if false;
+      allow delete: if isValidId(activityId) && isAdmin();
+    }
+
+    match /app_settings/{settingId} {
+      allow get: if isValidId(settingId) && isAdmin();
+      allow list: if isAdmin() && resource.data.allowNameChange is bool;
+      allow create: if isValidId(settingId) &&
+        isValidAppSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isValidId(settingId) &&
+        isValidAppSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['allowNameChange', 'allowMobileChange', 'allowMessageDelete', 'allowAvatarChange', 'updatedAt']) &&
+        isAdmin();
+      allow delete: if false;
+    }
+
+    // Read-only connectivity probe doc for startup check (returns missing/denied cleanly without exposing data)
+    match /test/connection {
+      allow get: if false;
+      allow list, write: if false;
+    }
+  }
+}

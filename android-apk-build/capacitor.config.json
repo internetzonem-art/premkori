@@ -1,0 +1,14 @@
+{
+  "appId": "com.premkori.chat",
+  "appName": "PREMKORI",
+  "webDir": "dist",
+  "server": {
+    "url": "https://ais-pre-vspulh3yebyiyyodmp5aja-685707612844.asia-east1.run.app",
+    "cleartext": false,
+    "allowNavigation": ["*"]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#16A34A"
+  }
+}

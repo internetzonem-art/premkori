@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+:root {
+  color-scheme: light;
+  --pk-bg: #F4F6F4;
+  --pk-surface: #FFFFFF;
+  --pk-surface-subtle: #EEF3EF;
+  --pk-border: #E2E8E3;
+  --pk-ink: #111816;
+  --pk-muted: #56635C;
+  --pk-accent: #16A34A;
+  --pk-accent-hover: #15803D;
+  --pk-bubble-out: #DCF8C6;
+  --pk-bubble-out-ink: #11301C;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: var(--font-sans);
+  background-color: var(--pk-bg);
+  color: var(--pk-ink);
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle WhatsApp-inspired wallpaper dot grid for the chat canvas */
+.chat-canvas-pattern {
+  background-color: #EFECE6;
+  background-image: radial-gradient(rgba(22, 163, 74, 0.08) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+/* Clean custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(86, 99, 92, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(86, 99, 92, 0.48);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

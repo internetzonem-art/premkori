@@ -1,0 +1,313 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted administrator membership document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Strictly admin role marker."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Admin display label."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was recorded."
+        }
+      },
+      "required": ["role", "displayName", "createdAt"]
+    },
+    "CloudUser": {
+      "title": "CloudUser",
+      "description": "Admin-synced directory snapshot of a PREMKORI user account without plaintext passwords.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique login ID assigned by the admin."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "User display name."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\.]+$",
+          "description": "Public handle without leading @."
+        },
+        "mobile": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 24,
+          "description": "User mobile number (private to admin and owner)."
+        },
+        "avatarUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "Display picture URL or preset asset path."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether the account is enabled."
+        },
+        "isOnline": {
+          "type": "boolean",
+          "description": "Live online status at sync time."
+        },
+        "lastSeen": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp of last activity."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": ["userId", "name", "username", "isActive", "isOnline", "updatedAt"]
+    },
+    "CloudMessage": {
+      "title": "CloudMessage",
+      "description": "Admin-synced 1v1 message archive including soft-deleted original text for audit.",
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique message identifier."
+        },
+        "conversationId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic 1v1 conversation identifier."
+        },
+        "senderId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Sender user ID."
+        },
+        "receiverId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Receiver user ID."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000,
+          "description": "Original message body preserved for admin visibility."
+        },
+        "isDeleted": {
+          "type": "boolean",
+          "description": "Whether the sender or admin soft-deleted this message."
+        },
+        "deletedBy": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "User ID that deleted the message, if deleted."
+        },
+        "deletedAt": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40,
+          "description": "ISO timestamp when message was deleted."
+        },
+        "sentAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp when message was sent."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest sync."
+        }
+      },
+      "required": ["messageId", "conversationId", "senderId", "receiverId", "text", "isDeleted", "sentAt", "updatedAt"]
+    },
+    "CloudCallLog": {
+      "title": "CloudCallLog",
+      "description": "Admin-synced record of a 1v1 voice or video call.",
+      "type": "object",
+      "properties": {
+        "callId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique call identifier."
+        },
+        "callerId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Initiating user ID."
+        },
+        "calleeId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Receiving user ID."
+        },
+        "callType": {
+          "type": "string",
+          "enum": ["voice", "video"],
+          "description": "Call media type."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ringing", "answered", "missed", "rejected", "ended"],
+          "description": "Final or current call outcome."
+        },
+        "durationSec": {
+          "type": "integer",
+          "description": "Call duration in seconds."
+        },
+        "startedAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp when call started."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest sync."
+        }
+      },
+      "required": ["callId", "callerId", "calleeId", "callType", "status", "durationSec", "startedAt", "updatedAt"]
+    },
+    "CloudActivity": {
+      "title": "CloudActivity",
+      "description": "Admin-only audit log entry tracking user events.",
+      "type": "object",
+      "properties": {
+        "activityId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique activity event identifier."
+        },
+        "actorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "User ID or admin label performing the action."
+        },
+        "eventType": {
+          "type": "string",
+          "enum": [
+            "login",
+            "logout",
+            "login_failed",
+            "profile_updated",
+            "message_sent",
+            "message_deleted",
+            "call_started",
+            "call_ended",
+            "call_missed",
+            "user_created",
+            "user_updated",
+            "user_deleted",
+            "settings_updated"
+          ],
+          "description": "Event classification."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "Human-readable description of the tracked action."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of sync."
+        }
+      },
+      "required": ["activityId", "actorId", "eventType", "summary", "createdAt"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global admin-controlled preferences for PREMKORI users.",
+      "type": "object",
+      "properties": {
+        "allowNameChange": {
+          "type": "boolean",
+          "description": "Allows users to update their display name."
+        },
+        "allowMobileChange": {
+          "type": "boolean",
+          "description": "Allows users to update their mobile number."
+        },
+        "allowMessageDelete": {
+          "type": "boolean",
+          "description": "Allows users to soft-delete messages while admin keeps audit copy."
+        },
+        "allowAvatarChange": {
+          "type": "boolean",
+          "description": "Allows users to change their display picture."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of settings update."
+        }
+      },
+      "required": ["allowNameChange", "allowMobileChange", "allowMessageDelete", "allowAvatarChange", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Admin authorization records restricted strictly to the verified bootstrap admin email."
+    },
+    "/cloud_users/{userId}": {
+      "schema": { "$ref": "#/entities/CloudUser" },
+      "description": "Admin-only cloud backup of user directory entries (contains private mobile numbers; zero plaintext passwords)."
+    },
+    "/cloud_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/CloudMessage" },
+      "description": "Admin-only cloud backup of 1v1 messages including soft-deleted original text."
+    },
+    "/cloud_calls/{callId}": {
+      "schema": { "$ref": "#/entities/CloudCallLog" },
+      "description": "Admin-only cloud backup of 1v1 voice and video call records."
+    },
+    "/cloud_activities/{activityId}": {
+      "schema": { "$ref": "#/entities/CloudActivity" },
+      "description": "Admin-only audit log of user activities."
+    },
+    "/app_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Admin-controlled application policies."
+    }
+  }
+}

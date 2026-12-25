@@ -1,0 +1,6 @@
+{
+  "name": "PREMKORI",
+  "description": "Minimal private 1-to-1 video calling, voice calling, and real-time messaging app with online status, editable profiles, and a private admin control panel.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
