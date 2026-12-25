@@ -1,4 +1,4 @@
-name: Build PREMKORI Android APK
+name: Build PREMKORI Android APK & AAB
 
 on:
   workflow_dispatch:
@@ -6,9 +6,9 @@ on:
     branches: [main, master]
 
 jobs:
-  build-apk:
+  build-android:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout project
         uses: actions/checkout@v4
@@ -58,16 +58,37 @@ jobs:
           PY
           npx cap sync android
 
-      - name: Compile real debug APK
+      - name: Apply PREMKORI custom launcher icon
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
+          SRC="public/assets/aistudio/Glossy_Green_Prem_Kori_Call_Logo_51530630.png"
+          for dir_size in "mipmap-mdpi:48" "mipmap-hdpi:72" "mipmap-xhdpi:96" "mipmap-xxhdpi:144" "mipmap-xxxhdpi:192"; do
+            DIR="android/app/src/main/res/${dir_size%%:*}"
+            SIZE="${dir_size##*:}"
+            if [ -d "$DIR" ]; then
+              convert "$SRC" -background white -alpha remove -flatten -resize "${SIZE}x${SIZE}" -gravity center -extent "${SIZE}x${SIZE}" "$DIR/ic_launcher.png"
+              convert "$SRC" -background white -alpha remove -flatten -resize "${SIZE}x${SIZE}" -gravity center -extent "${SIZE}x${SIZE}" "$DIR/ic_launcher_round.png"
+            fi
+          done
+
+      - name: Compile APK and AAB
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug bundleDebug --no-daemon
           ls -lh app/build/outputs/apk/debug/app-debug.apk
+          ls -lh app/build/outputs/bundle/debug/app-debug.aab
 
       - name: Upload PREMKORI APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: PREMKORI-android-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+
+      - name: Upload PREMKORI AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PREMKORI-android-aab
+          path: android/app/build/outputs/bundle/debug/app-debug.aab
           retention-days: 30

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Activity,
   Ban,
@@ -7,17 +7,22 @@ import {
   Copy,
   Edit3,
   Eye,
+  Film,
   KeyRound,
   LayoutDashboard,
   LogOut,
   MessageSquare,
+  Music,
   Phone,
+  Play,
   Plus,
   RefreshCw,
   Search,
   Settings,
   Shield,
+  Square,
   Trash2,
+  Upload,
   UserPlus,
   Users,
   Video,
@@ -45,6 +50,12 @@ import {
   signOutAdminFirebase,
   syncSnapshotToFirestore,
 } from '../lib/firebase';
+import {
+  BUILTIN_RINGTONES,
+  DEFAULT_RINGTONE_ID,
+  startRingtoneLoop,
+  type RingtoneHandle,
+} from '../lib/ringtones';
 import { PremkoriLogoIcon } from './BrandMark';
 import { Avatar } from './Avatar';
 import { SecureMedia } from './SecureMedia';
@@ -54,7 +65,7 @@ interface AdminPanelProps {
   onExit: () => void;
 }
 
-type AdminSection = 'overview' | 'users' | 'chats' | 'deleted' | 'calls' | 'activity' | 'settings';
+type AdminSection = 'overview' | 'users' | 'chats' | 'media' | 'deleted' | 'calls' | 'activity' | 'settings';
 
 export function AdminPanel({ token, onExit }: AdminPanelProps) {
   const [section, setSection] = useState<AdminSection>('overview');
@@ -73,6 +84,8 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
   const [conversations, setConversations] = useState<AdminConversationSummary[]>([]);
   const [messages, setMessages] = useState<AdminChatMessage[]>([]);
   const [deletedMessages, setDeletedMessages] = useState<AdminChatMessage[]>([]);
+  const [mediaGallery, setMediaGallery] = useState<AdminChatMessage[]>([]);
+  const [mediaFilter, setMediaFilter] = useState<'all' | 'image' | 'video' | 'audio'>('all');
   const [calls, setCalls] = useState<CallLog[]>([]);
   const [activities, setActivities] = useState<ActivityEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings>({
@@ -81,6 +94,7 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
     allowMobileChange: true,
     allowMessageDelete: true,
     allowAvatarChange: true,
+    defaultRingtone: DEFAULT_RINGTONE_ID,
   });
 
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
@@ -88,6 +102,11 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
   const [activityFilter, setActivityFilter] = useState('all');
   const [activitySearch, setActivitySearch] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
+  const [previewingTone, setPreviewingTone] = useState(false);
+  const [uploadingTone, setUploadingTone] = useState(false);
+  const [customToneName, setCustomToneName] = useState<string | null>(null);
+  const adminToneInputRef = useRef<HTMLInputElement | null>(null);
+  const adminPreviewRef = useRef<RingtoneHandle | null>(null);
 
   // Create User Modal State
   const [createOpen, setCreateOpen] = useState(false);
@@ -139,6 +158,7 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
       setConversations(data.conversations || []);
       setMessages(data.messages || []);
       setDeletedMessages(data.deletedMessages || []);
+      setMediaGallery(data.mediaGallery || []);
       setCalls(data.calls || []);
       setActivities(data.activities || []);
       if (data.settings) setSettings(data.settings);
@@ -148,6 +168,9 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
 
   useEffect(() => {
     loadOverview();
+    return () => {
+      adminPreviewRef.current?.stop();
+    };
   }, [loadOverview]);
 
   // Real-time WebSocket updates for Admin Panel
@@ -177,8 +200,14 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
         } else if (data.type === 'admin:message_new' && data.message) {
           const msg = data.message as AdminChatMessage;
           setMessages((prev) => (prev.some((m) => m.messageId === msg.messageId) ? prev : [...prev, msg]));
+          if (msg.originalMediaId && msg.originalMediaType && msg.originalMediaType !== 'text') {
+            setMediaGallery((prev) => (prev.some((m) => m.messageId === msg.messageId) ? prev : [msg, ...prev]));
+          }
           setStats((prev) => ({ ...prev, totalMessages: prev.totalMessages + 1 }));
           loadOverview();
+        } else if (data.type === 'admin:message_edited' && data.message) {
+          const msg = data.message as AdminChatMessage;
+          setMessages((prev) => prev.map((m) => (m.messageId === msg.messageId ? msg : m)));
         } else if (data.type === 'admin:message_deleted' && data.message) {
           const msg = data.message as AdminChatMessage;
           setMessages((prev) => prev.map((m) => (m.messageId === msg.messageId ? msg : m)));
@@ -308,6 +337,73 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
     }
   };
 
+  const handleSetDefaultRingtone = async (toneId: string) => {
+    adminPreviewRef.current?.stop();
+    setPreviewingTone(false);
+    setSettings((prev) => ({ ...prev, defaultRingtone: toneId }));
+    const res = await fetch('/api/admin/settings', {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ defaultRingtone: toneId }),
+    });
+    if (res.ok) {
+      flash('Default app ringtone updated.');
+    } else {
+      flash('Could not save ringtone setting.');
+    }
+  };
+
+  const handleAdminRingtoneUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) {
+      flash('Ringtone must be 8 MB or smaller.');
+      return;
+    }
+    setUploadingTone(true);
+    try {
+      const mime = file.type || 'audio/mpeg';
+      const res = await fetch('/api/ringtones/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': mime,
+          'X-Media-Mime': mime,
+          'X-Media-Name': file.name,
+        },
+        body: file,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        flash(data.error || 'Could not upload ringtone.');
+        return;
+      }
+      setCustomToneName(data.originalName || file.name);
+      await handleSetDefaultRingtone(data.ringtoneId);
+    } finally {
+      setUploadingTone(false);
+    }
+  };
+
+  const toggleAdminTonePreview = () => {
+    if (previewingTone) {
+      adminPreviewRef.current?.stop();
+      adminPreviewRef.current = null;
+      setPreviewingTone(false);
+      return;
+    }
+    setPreviewingTone(true);
+    adminPreviewRef.current = startRingtoneLoop(
+      settings.defaultRingtone || DEFAULT_RINGTONE_ID,
+      token,
+      () => {
+        setPreviewingTone(false);
+        flash('Browser blocked preview audio — click again.');
+      },
+    );
+  };
+
   const handleChangeAdminPass = async (e: FormEvent) => {
     e.preventDefault();
     const res = await fetch('/api/admin/change-password', {
@@ -382,10 +478,16 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
     return messages.filter((m) => m.conversationId === selectedConvId);
   }, [messages, selectedConvId]);
 
+  const filteredMedia = useMemo(() => {
+    if (mediaFilter === 'all') return mediaGallery;
+    return mediaGallery.filter((m) => m.originalMediaType === mediaFilter);
+  }, [mediaGallery, mediaFilter]);
+
   const navItems: { id: AdminSection; label: string; icon: typeof LayoutDashboard; count?: number }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'users', label: 'Users & IDs', icon: Users, count: users.length },
     { id: 'chats', label: 'All Chats', icon: MessageSquare, count: conversations.length },
+    { id: 'media', label: 'Media Gallery', icon: Film, count: mediaGallery.length },
     { id: 'deleted', label: 'Deleted Vault', icon: Trash2, count: stats.deletedMessages },
     { id: 'calls', label: 'Call Logs', icon: Phone, count: calls.length },
     { id: 'activity', label: 'Activity Log', icon: Activity },
@@ -879,6 +981,7 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
                                   mediaType={m.originalMediaType}
                                   mediaName={m.originalMediaName}
                                   durationSec={m.mediaDurationSec}
+                                  allowDownload
                                 />
                               </div>
                             )}
@@ -886,6 +989,18 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
                               <p className="text-sm text-[#111816] whitespace-pre-wrap break-words">
                                 {m.originalText}
                               </p>
+                            )}
+                            {m.editHistory && m.editHistory.length > 0 && (
+                              <div className="mt-2 pt-2 border-t border-[#EEF2EE] space-y-1">
+                                <p className="text-[10.5px] font-semibold text-[#56635C]">
+                                  Edit history ({m.editHistory.length})
+                                </p>
+                                {m.editHistory.map((h, idx) => (
+                                  <p key={idx} className="text-[11px] text-[#738079] break-words">
+                                    Earlier ({formatClockTime(h.editedAt)}): {h.text}
+                                  </p>
+                                ))}
+                              </div>
                             )}
                             {m.isDeleted && (
                               <p className="text-[11px] font-medium text-[#DC2626] mt-1.5">
@@ -936,12 +1051,93 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
                                 mediaType={m.originalMediaType}
                                 mediaName={m.originalMediaName}
                                 durationSec={m.mediaDurationSec}
+                                allowDownload
                               />
                             </div>
                           )}
                           {m.originalText && (
                             <p className="text-sm text-[#991B1B] mt-2 whitespace-pre-wrap break-words font-medium">
                               {m.originalText}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* MEDIA GALLERY (All Photos, Videos & Voice Notes) */}
+              {section === 'media' && (
+                <div className="bg-white border border-[#E2E8E3] rounded-2xl overflow-hidden">
+                  <div className="px-5 py-4 border-b border-[#E2E8E3] flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-sm font-bold text-[#111816]">
+                        Shared Photos, Videos &amp; Voice Notes
+                      </h2>
+                      <p className="text-xs text-[#56635C] mt-0.5">
+                        Includes deleted media preserved for admin review.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'all', label: 'All' },
+                          { id: 'image', label: 'Photos' },
+                          { id: 'video', label: 'Videos' },
+                          { id: 'audio', label: 'Voice' },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setMediaFilter(tab.id)}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                            mediaFilter === tab.id
+                              ? 'bg-[#E9F5EC] text-[#15803D]'
+                              : 'text-[#56635C] hover:bg-[#F4F6F4]'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {filteredMedia.length === 0 ? (
+                    <div className="p-12 text-center text-sm text-[#738079]">
+                      No shared media found for this filter yet.
+                    </div>
+                  ) : (
+                    <div className="p-5 grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {filteredMedia.map((m) => (
+                        <div
+                          key={m.messageId}
+                          className={`rounded-2xl border p-3.5 space-y-2.5 ${
+                            m.isDeleted ? 'bg-[#FEF2F2] border-[#FECACA]' : 'bg-[#F9FBF9] border-[#E2E8E3]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[#56635C]">
+                            <span className="truncate font-mono">
+                              <strong className="text-[#111816]">{m.senderId}</strong> → {m.receiverId}
+                            </span>
+                            <span className="shrink-0 font-mono tabular-nums">{formatShortDateTime(m.sentAt)}</span>
+                          </div>
+                          {m.originalMediaId && m.originalMediaType && m.originalMediaType !== 'text' && (
+                            <SecureMedia
+                              token={token}
+                              mediaId={m.originalMediaId}
+                              mediaType={m.originalMediaType}
+                              mediaName={m.originalMediaName}
+                              durationSec={m.mediaDurationSec}
+                              allowDownload
+                            />
+                          )}
+                          {m.originalText && (
+                            <p className="text-xs text-[#111816] break-words">{m.originalText}</p>
+                          )}
+                          {m.isDeleted && (
+                            <p className="text-[10.5px] font-semibold text-[#DC2626]">
+                              Deleted by {m.deletedBy || m.senderId}
                             </p>
                           )}
                         </div>
@@ -1000,7 +1196,7 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
                               <td className="py-3 px-4 font-mono tabular-nums text-xs text-[#56635C]">
                                 {formatDuration(c.durationSec)}
                               </td>
-                              <td className="py-3 px-4 font-mono tabular-nums text-xs text-[#738079] text-right">
+                              <td className="py-3 px-4 font-mono tabular-nums text-xs text-[#738079] text-right whitespace-nowrap">
                                 {formatShortDateTime(c.startedAt)}
                               </td>
                             </tr>
@@ -1167,8 +1363,66 @@ export function AdminPanel({ token, onExit }: AdminPanelProps) {
                     </div>
                   </div>
 
-                  {/* Passcode & Cloud Backup */}
+                  {/* Passcode, Default Ringtone & Cloud Backup */}
                   <div className="space-y-6">
+                    <div className="bg-white border border-[#E2E8E3] rounded-2xl p-6 space-y-3.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Music className="h-4 w-4 text-[#16A34A]" />
+                          <h2 className="font-display text-base font-bold text-[#111816]">
+                            Default Incoming Ringtone
+                          </h2>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={toggleAdminTonePreview}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#16A34A] hover:underline cursor-pointer"
+                        >
+                          {previewingTone ? (
+                            <Square className="h-3 w-3 fill-current" />
+                          ) : (
+                            <Play className="h-3 w-3 fill-current" />
+                          )}
+                          <span>{previewingTone ? 'Stop' : 'Preview'}</span>
+                        </button>
+                      </div>
+                      <p className="text-xs text-[#56635C]">
+                        Choose the default ringtone for incoming calls. Users can also pick their own in Profile settings.
+                      </p>
+                      <select
+                        value={settings.defaultRingtone || DEFAULT_RINGTONE_ID}
+                        onChange={(e) => handleSetDefaultRingtone(e.target.value)}
+                        className="w-full h-10 px-3 rounded-xl border border-[#D4DDD6] bg-[#F8FAF8] text-sm focus:outline-none focus:border-[#16A34A] focus:bg-white"
+                      >
+                        {BUILTIN_RINGTONES.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.label}
+                          </option>
+                        ))}
+                        {settings.defaultRingtone?.startsWith('custom:') && (
+                          <option value={settings.defaultRingtone}>
+                            {customToneName || 'Custom Uploaded Ringtone'}
+                          </option>
+                        )}
+                      </select>
+                      <input
+                        ref={adminToneInputRef}
+                        type="file"
+                        accept="audio/*"
+                        className="hidden"
+                        onChange={handleAdminRingtoneUpload}
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadingTone}
+                        onClick={() => adminToneInputRef.current?.click()}
+                        className="w-full h-9 rounded-xl border border-dashed border-[#C7D3CA] hover:border-[#16A34A] bg-[#F8FAF8] hover:bg-[#F0FDF4] text-xs font-medium text-[#37423C] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>{uploadingTone ? 'Uploading...' : 'Upload custom default MP3 / WAV / OGG'}</span>
+                      </button>
+                    </div>
+
                     <form
                       onSubmit={handleChangeAdminPass}
                       className="bg-white border border-[#E2E8E3] rounded-2xl p-6 space-y-4"

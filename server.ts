@@ -27,6 +27,12 @@ type ActivityEventType =
   | 'user_deleted'
   | 'settings_updated';
 
+interface ChatPref {
+  archived?: boolean;
+  locked?: boolean;
+  clearedAt?: string;
+}
+
 interface StoredUser {
   userId: string;
   passwordHash: string;
@@ -36,6 +42,9 @@ interface StoredUser {
   avatarUrl: string;
   isActive: boolean;
   lastSeen: string;
+  chatLockPinHash?: string;
+  chatPrefs?: Record<string, ChatPref>;
+  ringtone?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -53,9 +62,13 @@ interface StoredMessage {
   mediaMime?: string;
   mediaName?: string;
   mediaDurationSec?: number;
+  isEdited?: boolean;
+  editedAt?: string;
+  editHistory?: { text: string; editedAt: string }[];
   isDeleted: boolean;
   deletedBy?: string;
   deletedAt?: string;
+  deletedFor?: string[];
   sentAt: string;
   readAt?: string;
 }
@@ -69,6 +82,7 @@ interface StoredMediaMeta {
   originalName: string;
   size: number;
   createdAt: string;
+  isRingtone?: boolean;
 }
 
 interface StoredCall {
@@ -97,11 +111,18 @@ interface AppSettings {
   allowMobileChange: boolean;
   allowMessageDelete: boolean;
   allowAvatarChange: boolean;
+  defaultRingtone?: string;
+}
+
+interface PersistedUserSession {
+  userId: string;
+  createdAt: number;
 }
 
 interface StoreData {
   adminPasswordHash: string | null;
   users: Record<string, StoredUser>;
+  userSessions?: Record<string, PersistedUserSession>;
   messages: StoredMessage[];
   media: Record<string, StoredMediaMeta>;
   calls: StoredCall[];
@@ -125,6 +146,7 @@ const MAX_MESSAGES = 5000;
 const MAX_CALLS = 1500;
 const MAX_ACTIVITIES = 3000;
 const MAX_MEDIA_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_RINGTONE_BYTES = 8 * 1024 * 1024; // 8 MB
 
 const ALLOWED_MEDIA_MIMES: Record<string, { ext: string; type: Exclude<MediaType, 'text'> }> = {
   'image/jpeg': { ext: 'jpg', type: 'image' },
@@ -142,12 +164,38 @@ const ALLOWED_MEDIA_MIMES: Record<string, { ext: string; type: Exclude<MediaType
   'audio/wav': { ext: 'wav', type: 'audio' },
 };
 
+const ALLOWED_RINGTONE_MIMES: Record<string, { ext: string }> = {
+  'audio/mpeg': { ext: 'mp3' },
+  'audio/mp3': { ext: 'mp3' },
+  'audio/wav': { ext: 'wav' },
+  'audio/x-wav': { ext: 'wav' },
+  'audio/ogg': { ext: 'ogg' },
+  'audio/mp4': { ext: 'm4a' },
+  'audio/webm': { ext: 'webm' },
+};
+
+const BUILTIN_RINGTONE_IDS = new Set(['tiktok_viral', 'classic_phone', 'soft_melody', 'retro_pulse']);
+
+function sanitizeRingtone(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (BUILTIN_RINGTONE_IDS.has(trimmed)) return trimmed;
+  if (trimmed.startsWith('custom:')) {
+    const mediaId = trimmed.slice(7);
+    const meta = store.media[mediaId];
+    if (meta && meta.isRingtone) return trimmed;
+  }
+  return undefined;
+}
+
 const DEFAULT_SETTINGS: AppSettings = {
   allowSelfRegister: true,
   allowNameChange: true,
   allowMobileChange: true,
   allowMessageDelete: true,
   allowAvatarChange: true,
+  defaultRingtone: 'tiktok_viral',
 };
 
 function ensureDir() {
@@ -168,6 +216,8 @@ function loadStore(): StoreData {
       return {
         adminPasswordHash: typeof parsed.adminPasswordHash === 'string' ? parsed.adminPasswordHash : null,
         users: parsed.users && typeof parsed.users === 'object' ? parsed.users : {},
+        userSessions:
+          parsed.userSessions && typeof parsed.userSessions === 'object' ? parsed.userSessions : {},
         messages: Array.isArray(parsed.messages) ? parsed.messages : [],
         media: parsed.media && typeof parsed.media === 'object' ? parsed.media : {},
         calls: Array.isArray(parsed.calls) ? parsed.calls : [],
@@ -181,6 +231,7 @@ function loadStore(): StoreData {
   return {
     adminPasswordHash: null,
     users: {},
+    userSessions: {},
     messages: [],
     media: {},
     calls: [],
@@ -252,10 +303,68 @@ function isAdminSetupRequired(): boolean {
 }
 
 const sessions = new Map<string, SessionRecord>();
+const USER_COOKIE_NAME = 'premkori_sid';
+const PERSISTENT_MAX_AGE_SEC = 60 * 60 * 24 * 365 * 10; // 10 years (until explicit logout)
+
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const fwd = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || fwd.includes('https');
+}
+
+function setUserSessionCookie(req: Request, res: Response, token: string) {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${USER_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${PERSISTENT_MAX_AGE_SEC}`,
+    secure ? 'SameSite=None; Secure' : 'SameSite=Lax',
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearUserSessionCookie(req: Request, res: Response) {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${USER_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    secure ? 'SameSite=None; Secure' : 'SameSite=Lax',
+  ];
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function extractCookieToken(req: Request): string | null {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return null;
+  for (const rawPart of cookieHeader.split(';')) {
+    const idx = rawPart.indexOf('=');
+    if (idx === -1) continue;
+    const key = rawPart.slice(0, idx).trim();
+    if (key === USER_COOKIE_NAME) {
+      return decodeURIComponent(rawPart.slice(idx + 1).trim()) || null;
+    }
+  }
+  return null;
+}
 
 function issueSession(role: 'user' | 'admin', userId?: string): string {
   const token = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
+  if (role === 'user' && userId) {
+    if (!store.userSessions) store.userSessions = {};
+    store.userSessions[hashSessionToken(token)] = {
+      userId,
+      createdAt: now,
+    };
+    persistStoreNow();
+    return token;
+  }
   sessions.set(token, {
     token,
     role,
@@ -268,20 +377,36 @@ function issueSession(role: 'user' | 'admin', userId?: string): string {
 
 function getSessionFromToken(token?: string | null): SessionRecord | null {
   if (!token || typeof token !== 'string') return null;
+
+  // Check in-memory admin session
   const rec = sessions.get(token);
-  if (!rec) return null;
-  if (Date.now() > rec.expiresAt) {
-    sessions.delete(token);
-    return null;
-  }
-  if (rec.role === 'user') {
-    const u = rec.userId ? store.users[rec.userId] : undefined;
-    if (!u || !u.isActive) {
+  if (rec) {
+    if (Date.now() > rec.expiresAt) {
       sessions.delete(token);
       return null;
     }
+    return rec;
   }
-  return rec;
+
+  // Check persistent user session (hashed on disk, never expires until logout)
+  const hashed = hashSessionToken(token);
+  const persisted = store.userSessions?.[hashed];
+  if (!persisted) return null;
+  const u = store.users[persisted.userId];
+  if (!u || !u.isActive) {
+    if (store.userSessions) {
+      delete store.userSessions[hashed];
+      scheduleSave();
+    }
+    return null;
+  }
+  return {
+    token,
+    role: 'user',
+    userId: persisted.userId,
+    createdAt: persisted.createdAt,
+    expiresAt: Number.MAX_SAFE_INTEGER,
+  };
 }
 
 function revokeUserSessions(userId: string) {
@@ -290,12 +415,25 @@ function revokeUserSessions(userId: string) {
       sessions.delete(token);
     }
   }
+  if (store.userSessions) {
+    let changed = false;
+    for (const [hash, rec] of Object.entries(store.userSessions)) {
+      if (rec.userId === userId) {
+        delete store.userSessions[hash];
+        changed = true;
+      }
+    }
+    if (changed) scheduleSave();
+  }
 }
 
 function extractBearer(req: Request): string | null {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  return authHeader.slice(7).trim() || null;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const t = authHeader.slice(7).trim();
+    if (t) return t;
+  }
+  return extractCookieToken(req);
 }
 
 function requireUser(req: Request, res: Response, next: NextFunction) {
@@ -311,7 +449,10 @@ function requireUser(req: Request, res: Response, next: NextFunction) {
 }
 
 function requireAdmin(req: Request, res: Response, next: NextFunction) {
-  const session = getSessionFromToken(extractBearer(req));
+  const authHeader = req.headers.authorization;
+  const bearerOnly =
+    authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() || null : null;
+  const session = getSessionFromToken(bearerOnly);
   if (!session || session.role !== 'admin') {
     res.status(401).json({ error: 'Admin access required.' });
     return;
@@ -423,13 +564,18 @@ function toPublicUser(u: StoredUser) {
     isActive: u.isActive,
     isOnline: isUserOnline(u.userId),
     lastSeen: u.lastSeen,
+    hasChatLockPin: Boolean(u.chatLockPinHash),
+    ringtone: u.ringtone || '',
     createdAt: u.createdAt,
     updatedAt: u.updatedAt,
   };
 }
 
 function maskMessageForUser(m: StoredMessage) {
-  if (!m.isDeleted) return { ...m };
+  if (!m.isDeleted) {
+    const { editHistory: _hidden, deletedFor: _df, ...rest } = m;
+    return rest;
+  }
   return {
     messageId: m.messageId,
     conversationId: m.conversationId,
@@ -452,6 +598,7 @@ function messageForAdmin(m: StoredMessage) {
     originalMediaType: m.mediaType,
     originalMediaMime: m.mediaMime,
     originalMediaName: m.mediaName,
+    editHistory: m.editHistory || [],
   };
 }
 
@@ -479,6 +626,7 @@ function buildAdminStats() {
 
 // ===== Express App =====
 const app = express();
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 
@@ -575,6 +723,7 @@ app.post('/api/auth/register', (req, res) => {
   persistStoreNow();
 
   const token = issueSession('user', user.userId);
+  setUserSessionCookie(req, res, token);
   logActivity(user.userId, 'user_created', `${user.name} (@${user.username}) created their own account`);
   // Notify only admins — do NOT broadcast new users to other users' chat lists
   broadcastToAdmins({ type: 'user:created', user: toPublicUser(user) });
@@ -614,6 +763,7 @@ app.post('/api/auth/login', (req, res) => {
   scheduleSave();
 
   const token = issueSession('user', user.userId);
+  setUserSessionCookie(req, res, token);
   logActivity(user.userId, 'login', `${user.name} (@${user.username}) signed in`);
   res.json({ token, user: toPublicUser(user), settings: store.settings });
 });
@@ -621,16 +771,21 @@ app.post('/api/auth/login', (req, res) => {
 app.post('/api/auth/logout', requireUser, (req, res) => {
   const sessionUser = (req as Request & { sessionUser?: StoredUser; sessionToken?: string }).sessionUser!;
   const sessionToken = (req as Request & { sessionToken?: string }).sessionToken!;
+  if (store.userSessions) {
+    delete store.userSessions[hashSessionToken(sessionToken)];
+  }
   sessions.delete(sessionToken);
+  clearUserSessionCookie(req, res);
   sessionUser.lastSeen = new Date().toISOString();
-  scheduleSave();
+  persistStoreNow();
   logActivity(sessionUser.userId, 'logout', `${sessionUser.name} signed out`);
   res.json({ ok: true });
 });
 
 app.get('/api/me', requireUser, (req, res) => {
-  const sessionUser = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
-  res.json({ user: toPublicUser(sessionUser), settings: store.settings });
+  const sessionUser = (req as Request & { sessionUser?: StoredUser; sessionToken?: string }).sessionUser!;
+  const sessionToken = (req as Request & { sessionToken?: string }).sessionToken!;
+  res.json({ token: sessionToken, user: toPublicUser(sessionUser), settings: store.settings });
 });
 
 app.patch('/api/me', requireUser, (req, res) => {
@@ -696,6 +851,18 @@ app.patch('/api/me', requireUser, (req, res) => {
     }
   }
 
+  if (typeof req.body?.ringtone === 'string') {
+    const safeTone = sanitizeRingtone(req.body.ringtone);
+    if (safeTone === undefined) {
+      res.status(400).json({ error: 'Invalid ringtone selection.' });
+      return;
+    }
+    if (safeTone !== (sessionUser.ringtone || '')) {
+      changes.push('updated ringtone');
+      sessionUser.ringtone = safeTone;
+    }
+  }
+
   if (changes.length > 0) {
     sessionUser.updatedAt = new Date().toISOString();
     scheduleSave();
@@ -715,8 +882,9 @@ app.patch('/api/me', requireUser, (req, res) => {
 // ===== User Contacts (ONLY existing conversations), Username Search & Media =====
 app.get('/api/contacts', requireUser, (req, res) => {
   const me = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
+  const prefs = me.chatPrefs || {};
 
-  // Show ONLY contacts with whom this user already has at least one message
+  // Show ONLY contacts with whom this user already has at least one non-cleared message
   const chattedPeerIds = new Set<string>();
   for (const m of store.messages) {
     if (m.senderId === me.userId) chattedPeerIds.add(m.receiverId);
@@ -727,8 +895,16 @@ app.get('/api/contacts', requireUser, (req, res) => {
     .map((peerId) => store.users[peerId])
     .filter((u): u is StoredUser => Boolean(u))
     .map((u) => {
+      const pref = prefs[u.userId] || {};
       const convId = makeConversationId(me.userId, u.userId);
-      const convMsgs = store.messages.filter((m) => m.conversationId === convId);
+      const convMsgs = store.messages.filter(
+        (m) =>
+          m.conversationId === convId &&
+          (!pref.clearedAt || m.sentAt > pref.clearedAt) &&
+          !m.deletedFor?.includes(me.userId),
+      );
+      if (convMsgs.length === 0) return null;
+
       const last = convMsgs[convMsgs.length - 1];
       const unreadCount = convMsgs.filter(
         (m) => m.receiverId === me.userId && !m.readAt && !m.isDeleted,
@@ -743,17 +919,106 @@ app.get('/api/contacts', requireUser, (req, res) => {
         isActive: u.isActive,
         isOnline: isUserOnline(u.userId),
         lastSeen: u.lastSeen,
-        lastMessageText: last ? describeMediaPreview(last) : '',
+        lastMessageText: pref.locked ? 'Locked chat' : last ? describeMediaPreview(last) : '',
         lastMessageAt: last ? last.sentAt : '',
-        lastMessageIsDeleted: last ? last.isDeleted : false,
+        lastMessageIsDeleted: pref.locked ? false : last ? last.isDeleted : false,
         lastMessageSenderId: last ? last.senderId : '',
-        lastMessageMediaType: last && !last.isDeleted ? last.mediaType || 'text' : 'text',
+        lastMessageMediaType: pref.locked ? 'text' : last && !last.isDeleted ? last.mediaType || 'text' : 'text',
         unreadCount,
+        isArchived: Boolean(pref.archived),
+        isLocked: Boolean(pref.locked),
       };
-    });
+    })
+    .filter((c): c is NonNullable<typeof c> => Boolean(c));
 
   contacts.sort((a, b) => (b.lastMessageAt || '').localeCompare(a.lastMessageAt || ''));
   res.json({ contacts });
+});
+
+// Chat Archive, Lock PIN & Per-User Clear/Delete Chat
+app.post('/api/chats/set-pin', requireUser, (req, res) => {
+  const me = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
+  const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+  const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin.trim() : '';
+  if (!/^\d{4,8}$/.test(pin)) {
+    res.status(400).json({ error: 'Chat Lock PIN must be 4 to 8 digits.' });
+    return;
+  }
+  if (me.chatLockPinHash && !verifyPassword(currentPin, me.chatLockPinHash)) {
+    res.status(401).json({ error: 'Current PIN is incorrect.' });
+    return;
+  }
+  me.chatLockPinHash = hashPassword(pin);
+  me.updatedAt = new Date().toISOString();
+  scheduleSave();
+  res.json({ ok: true, user: toPublicUser(me) });
+});
+
+app.post('/api/chats/verify-pin', requireUser, (req, res) => {
+  const me = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
+  const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+  if (!me.chatLockPinHash) {
+    res.status(400).json({ error: 'No Chat Lock PIN set yet.' });
+    return;
+  }
+  if (!verifyPassword(pin, me.chatLockPinHash)) {
+    res.status(401).json({ error: 'Wrong PIN. Please try again.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/chats/:peerId/archive', requireUser, (req, res) => {
+  const me = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
+  const peerId = String(req.params.peerId || '').trim();
+  if (!store.users[peerId]) {
+    res.status(404).json({ error: 'Contact not found.' });
+    return;
+  }
+  if (!me.chatPrefs) me.chatPrefs = {};
+  const cur = me.chatPrefs[peerId] || {};
+  const nextArchived = typeof req.body?.archived === 'boolean' ? req.body.archived : !cur.archived;
+  me.chatPrefs[peerId] = { ...cur, archived: nextArchived };
+  scheduleSave();
+  res.json({ ok: true, isArchived: nextArchived });
+});
+
+app.post('/api/chats/:peerId/lock', requireUser, (req, res) => {
+  const me = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
+  const peerId = String(req.params.peerId || '').trim();
+  if (!store.users[peerId]) {
+    res.status(404).json({ error: 'Contact not found.' });
+    return;
+  }
+  const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+  if (!me.chatLockPinHash) {
+    if (!/^\d{4,8}$/.test(pin)) {
+      res.status(400).json({ error: 'Set a 4 to 8 digit PIN to lock chats.' });
+      return;
+    }
+    me.chatLockPinHash = hashPassword(pin);
+  } else if (!verifyPassword(pin, me.chatLockPinHash)) {
+    res.status(401).json({ error: 'Incorrect Chat Lock PIN.' });
+    return;
+  }
+
+  if (!me.chatPrefs) me.chatPrefs = {};
+  const cur = me.chatPrefs[peerId] || {};
+  const nextLocked = typeof req.body?.locked === 'boolean' ? req.body.locked : !cur.locked;
+  me.chatPrefs[peerId] = { ...cur, locked: nextLocked };
+  scheduleSave();
+  res.json({ ok: true, isLocked: nextLocked, user: toPublicUser(me) });
+});
+
+app.post('/api/chats/:peerId/delete', requireUser, (req, res) => {
+  const me = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
+  const peerId = String(req.params.peerId || '').trim();
+  if (!me.chatPrefs) me.chatPrefs = {};
+  const cur = me.chatPrefs[peerId] || {};
+  me.chatPrefs[peerId] = { ...cur, clearedAt: new Date().toISOString(), archived: false };
+  scheduleSave();
+  logActivity(me.userId, 'message_deleted', `${me.userId} deleted/cleared chat with ${peerId} (messages preserved for admin)`);
+  res.json({ ok: true });
 });
 
 app.get('/api/users/search', requireUser, (req, res) => {
@@ -870,17 +1135,19 @@ app.get('/api/media/:mediaId', (req, res) => {
   }
 
   if (session.role !== 'admin') {
-    const uid = session.userId;
-    const isUploader = meta.uploaderId === uid;
-    const allowedMessage = store.messages.some(
-      (m) =>
-        m.mediaId === mediaId &&
-        !m.isDeleted &&
-        (m.senderId === uid || m.receiverId === uid),
-    );
-    if (!isUploader && !allowedMessage) {
-      res.status(403).json({ error: 'Not authorized to view this media.' });
-      return;
+    if (!meta.isRingtone) {
+      const uid = session.userId;
+      const isUploader = meta.uploaderId === uid;
+      const allowedMessage = store.messages.some(
+        (m) =>
+          m.mediaId === mediaId &&
+          !m.isDeleted &&
+          (m.senderId === uid || m.receiverId === uid),
+      );
+      if (!isUploader && !allowedMessage) {
+        res.status(403).json({ error: 'Not authorized to view this media.' });
+        return;
+      }
     }
   }
 
@@ -896,6 +1163,66 @@ app.get('/api/media/:mediaId', (req, res) => {
   res.sendFile(resolvedPath);
 });
 
+// Upload Custom Ringtone (User or Admin)
+app.post(
+  '/api/ringtones/upload',
+  express.raw({ type: '*/*', limit: MAX_RINGTONE_BYTES }),
+  (req, res) => {
+    const session = getSessionFromToken(extractBearer(req));
+    if (!session) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const rawMime = String(req.headers['x-media-mime'] || req.headers['content-type'] || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const spec = ALLOWED_RINGTONE_MIMES[rawMime];
+    if (!spec) {
+      res.status(400).json({ error: 'Upload an MP3, WAV, OGG, M4A, or WebM audio file.' });
+      return;
+    }
+    const body = req.body;
+    if (!Buffer.isBuffer(body) || body.length === 0) {
+      res.status(400).json({ error: 'Empty ringtone file.' });
+      return;
+    }
+    if (body.length > MAX_RINGTONE_BYTES) {
+      res.status(413).json({ error: 'Ringtone must be 8 MB or smaller.' });
+      return;
+    }
+
+    const mediaId = newId('rng');
+    const safeFilename = `${mediaId}.${spec.ext}`;
+    const resolvedPath = path.resolve(UPLOAD_DIR, safeFilename);
+    if (!resolvedPath.startsWith(UPLOAD_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid destination.' });
+      return;
+    }
+    ensureDir();
+    fs.writeFileSync(resolvedPath, body, { mode: 0o600 });
+
+    const originalName = String(req.headers['x-media-name'] || safeFilename)
+      .replace(/[^a-zA-Z0-9._\- ]/g, '')
+      .slice(0, 80);
+
+    const meta: StoredMediaMeta = {
+      mediaId,
+      filename: safeFilename,
+      mime: rawMime === 'audio/mp3' ? 'audio/mpeg' : rawMime === 'audio/x-wav' ? 'audio/wav' : rawMime,
+      mediaType: 'audio',
+      uploaderId: session.role === 'admin' ? 'admin' : session.userId || 'unknown',
+      originalName: originalName || safeFilename,
+      size: body.length,
+      createdAt: new Date().toISOString(),
+      isRingtone: true,
+    };
+    store.media[mediaId] = meta;
+    scheduleSave();
+    res.status(201).json({ ringtoneId: `custom:${mediaId}`, mediaId, originalName: meta.originalName });
+  },
+);
+
 app.get('/api/conversations/:peerId/messages', requireUser, (req, res) => {
   const me = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
   const peerId = String(req.params.peerId || '').trim();
@@ -905,11 +1232,17 @@ app.get('/api/conversations/:peerId/messages', requireUser, (req, res) => {
   }
 
   const convId = makeConversationId(me.userId, peerId);
+  const pref = me.chatPrefs?.[peerId];
   const now = new Date().toISOString();
   let newlyRead = false;
 
   const list = store.messages
-    .filter((m) => m.conversationId === convId)
+    .filter(
+      (m) =>
+        m.conversationId === convId &&
+        (!pref?.clearedAt || m.sentAt > pref.clearedAt) &&
+        !m.deletedFor?.includes(me.userId),
+    )
     .slice(-300)
     .map((m) => {
       if (m.receiverId === me.userId && !m.readAt && !m.isDeleted) {
@@ -945,7 +1278,7 @@ app.post('/api/messages', requireUser, (req, res) => {
   let mediaMeta: StoredMediaMeta | undefined;
   if (mediaId) {
     mediaMeta = store.media[mediaId];
-    if (!mediaMeta || mediaMeta.uploaderId !== me.userId) {
+    if (!mediaMeta || mediaMeta.uploaderId !== me.userId || mediaMeta.isRingtone) {
       res.status(400).json({ error: 'Invalid media attachment.' });
       return;
     }
@@ -1005,6 +1338,53 @@ app.post('/api/messages', requireUser, (req, res) => {
   res.status(201).json({ message: userPayload });
 });
 
+app.post('/api/messages/:messageId/edit', requireUser, (req, res) => {
+  const me = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
+  const messageId = String(req.params.messageId || '');
+  const nextText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+
+  if (!nextText || nextText.length > 2000) {
+    res.status(400).json({ error: 'Edited message must be 1 to 2000 characters.' });
+    return;
+  }
+
+  const msg = store.messages.find((m) => m.messageId === messageId);
+  if (!msg) {
+    res.status(404).json({ error: 'Message not found.' });
+    return;
+  }
+  if (msg.senderId !== me.userId) {
+    res.status(403).json({ error: 'You can only edit your own messages.' });
+    return;
+  }
+  if (msg.isDeleted) {
+    res.status(400).json({ error: 'Cannot edit a deleted message.' });
+    return;
+  }
+
+  if (msg.text !== nextText) {
+    const editedAt = new Date().toISOString();
+    if (!msg.editHistory) msg.editHistory = [];
+    msg.editHistory.push({ text: msg.text, editedAt });
+    msg.text = nextText;
+    msg.isEdited = true;
+    msg.editedAt = editedAt;
+    scheduleSave();
+
+    const userPayload = maskMessageForUser(msg);
+    sendToUser(msg.senderId, { type: 'message:edited', message: userPayload });
+    sendToUser(msg.receiverId, { type: 'message:edited', message: userPayload });
+    broadcastToAdmins({ type: 'admin:message_edited', message: messageForAdmin(msg) });
+    logActivity(
+      me.userId,
+      'message_sent',
+      `${me.userId} edited a message to ${msg.receiverId}: "${nextText.slice(0, 60)}"`,
+    );
+  }
+
+  res.json({ message: maskMessageForUser(msg) });
+});
+
 app.post('/api/messages/:messageId/delete', requireUser, (req, res) => {
   const me = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
   if (!store.settings.allowMessageDelete) {
@@ -1040,6 +1420,32 @@ app.post('/api/messages/:messageId/delete', requireUser, (req, res) => {
   }
 
   res.json({ message: maskMessageForUser(msg) });
+});
+
+app.post('/api/messages/:messageId/delete-for-me', requireUser, (req, res) => {
+  const me = (req as Request & { sessionUser?: StoredUser }).sessionUser!;
+  const messageId = String(req.params.messageId || '');
+  const msg = store.messages.find((m) => m.messageId === messageId);
+  if (!msg) {
+    res.status(404).json({ error: 'Message not found.' });
+    return;
+  }
+  if (msg.senderId !== me.userId && msg.receiverId !== me.userId) {
+    res.status(403).json({ error: 'Not authorized to delete this message.' });
+    return;
+  }
+  if (!msg.deletedFor) msg.deletedFor = [];
+  if (!msg.deletedFor.includes(me.userId)) {
+    msg.deletedFor.push(me.userId);
+    scheduleSave();
+    sendToUser(me.userId, { type: 'message:deleted_for_me', messageId: msg.messageId });
+    logActivity(
+      me.userId,
+      'message_deleted',
+      `${me.userId} deleted a message for themselves (still visible to peer & admin)`,
+    );
+  }
+  res.json({ ok: true, messageId: msg.messageId });
 });
 
 app.get('/api/calls', requireUser, (req, res) => {
@@ -1189,6 +1595,11 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
     conversations,
     messages: store.messages.slice(-500).map(messageForAdmin),
     deletedMessages: store.messages.filter((m) => m.isDeleted).slice(-300).reverse().map(messageForAdmin),
+    mediaGallery: store.messages
+      .filter((m) => Boolean(m.mediaId && m.mediaType && m.mediaType !== 'text'))
+      .slice(-300)
+      .reverse()
+      .map(messageForAdmin),
     calls: store.calls.slice(0, 200),
     activities: store.activities.slice(0, 300),
     settings: store.settings,
@@ -1334,6 +1745,10 @@ app.patch('/api/admin/settings', requireAdmin, (req, res) => {
   if (typeof req.body?.allowMobileChange === 'boolean') store.settings.allowMobileChange = req.body.allowMobileChange;
   if (typeof req.body?.allowMessageDelete === 'boolean') store.settings.allowMessageDelete = req.body.allowMessageDelete;
   if (typeof req.body?.allowAvatarChange === 'boolean') store.settings.allowAvatarChange = req.body.allowAvatarChange;
+  if (typeof req.body?.defaultRingtone === 'string') {
+    const safeTone = sanitizeRingtone(req.body.defaultRingtone);
+    if (safeTone) store.settings.defaultRingtone = safeTone;
+  }
   persistStoreNow();
   logActivity('admin', 'settings_updated', 'Updated app user control policies');
   broadcastToAllUsers({ type: 'settings:updated', settings: store.settings });

@@ -1,5 +1,5 @@
-const CACHE_NAME = 'premkori-shell-v1';
-const APP_SHELL = ['/', '/manifest.json', '/icon.svg'];
+const CACHE_NAME = 'premkori-shell-v2';
+const APP_SHELL = ['/', '/manifest.json', '/pwa-192x192.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

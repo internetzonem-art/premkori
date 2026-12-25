@@ -24,6 +24,7 @@ export interface AppSettings {
   allowMobileChange: boolean;
   allowMessageDelete: boolean;
   allowAvatarChange: boolean;
+  defaultRingtone?: string;
 }
 
 export interface UserProfile {
@@ -35,6 +36,8 @@ export interface UserProfile {
   isActive: boolean;
   isOnline: boolean;
   lastSeen: string;
+  hasChatLockPin?: boolean;
+  ringtone?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -63,6 +66,8 @@ export interface ContactSummary {
   lastMessageSenderId: string;
   lastMessageMediaType?: MediaType;
   unreadCount: number;
+  isArchived?: boolean;
+  isLocked?: boolean;
 }
 
 export interface ChatMessage {
@@ -76,6 +81,8 @@ export interface ChatMessage {
   mediaMime?: string;
   mediaName?: string;
   mediaDurationSec?: number;
+  isEdited?: boolean;
+  editedAt?: string;
   isDeleted: boolean;
   deletedBy?: string;
   deletedAt?: string;
@@ -89,6 +96,7 @@ export interface AdminChatMessage extends ChatMessage {
   originalMediaType?: MediaType;
   originalMediaMime?: string;
   originalMediaName?: string;
+  editHistory?: { text: string; editedAt: string }[];
 }
 
 export interface CallLog {
@@ -137,5 +145,5 @@ export const PRESET_AVATARS = [
   { id: 'preset-two', label: 'Portrait 2', url: '/src/assets/images/avatar_preset_two_1798175926201.jpg' },
 ] as const;
 
-export const PREMKORI_LOGO_IMAGE = '/src/assets/images/premkori_logo_emblem_1798175923450.jpg';
+export const PREMKORI_LOGO_IMAGE = '/assets/aistudio/Glossy_Green_Prem_Kori_Call_Logo_51530630.png';
 export const LOGIN_BACKDROP_IMAGE = '/src/assets/images/login_ambient_backdrop_1798175923498.jpg';

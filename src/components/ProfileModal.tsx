@@ -1,9 +1,16 @@
-import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { Camera, Check, Phone, Trash2, User, X } from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { Camera, Check, Music, Phone, Play, Square, Trash2, Upload, User, X } from 'lucide-react';
 import { PRESET_AVATARS, type AppSettings, type UserProfile } from '../types';
+import {
+  BUILTIN_RINGTONES,
+  resolveEffectiveRingtone,
+  startRingtoneLoop,
+  type RingtoneHandle,
+} from '../lib/ringtones';
 import { Avatar } from './Avatar';
 
 interface ProfileModalProps {
+  token: string;
   user: UserProfile;
   settings: AppSettings;
   onSave: (updates: {
@@ -11,19 +18,89 @@ interface ProfileModalProps {
     mobile?: string;
     username?: string;
     avatarUrl?: string;
+    ringtone?: string;
   }) => Promise<void>;
   onClose: () => void;
 }
 
-export function ProfileModal({ user, settings, onSave, onClose }: ProfileModalProps) {
+export function ProfileModal({ token, user, settings, onSave, onClose }: ProfileModalProps) {
   const [name, setName] = useState(user.name);
   const [username, setUsername] = useState(user.username);
   const [mobile, setMobile] = useState(user.mobile || '');
   const [avatarUrl, setAvatarUrl] = useState(user.avatarUrl || '');
+  const [ringtone, setRingtone] = useState(
+    resolveEffectiveRingtone(user.ringtone, settings.defaultRingtone),
+  );
+  const [customRingtoneName, setCustomRingtoneName] = useState<string | null>(
+    user.ringtone?.startsWith('custom:') ? 'Custom uploaded ringtone' : null,
+  );
+  const [uploadingTone, setUploadingTone] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const toneInputRef = useRef<HTMLInputElement | null>(null);
+  const previewRef = useRef<RingtoneHandle | null>(null);
+
+  useEffect(() => {
+    return () => {
+      previewRef.current?.stop();
+    };
+  }, []);
+
+  const stopPreview = () => {
+    previewRef.current?.stop();
+    previewRef.current = null;
+    setPreviewing(false);
+  };
+
+  const handleTogglePreview = () => {
+    if (previewing) {
+      stopPreview();
+      return;
+    }
+    setPreviewing(true);
+    previewRef.current = startRingtoneLoop(ringtone, token, () => {
+      setError('Tap again or check browser sound settings to preview.');
+      stopPreview();
+    });
+  };
+
+  const handleRingtoneUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) {
+      setError('Ringtone file must be 8 MB or smaller.');
+      return;
+    }
+    stopPreview();
+    setUploadingTone(true);
+    setError(null);
+    try {
+      const mime = file.type || 'audio/mpeg';
+      const res = await fetch('/api/ringtones/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': mime,
+          'X-Media-Mime': mime,
+          'X-Media-Name': file.name,
+        },
+        body: file,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || 'Could not upload ringtone.');
+        return;
+      }
+      setRingtone(data.ringtoneId);
+      setCustomRingtoneName(data.originalName || file.name);
+    } finally {
+      setUploadingTone(false);
+    }
+  };
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -33,7 +110,6 @@ export function ProfileModal({ user, settings, onSave, onClose }: ProfileModalPr
       return;
     }
 
-    // Compress and resize avatar cleanly on client to keep storage crisp and fast
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
@@ -60,15 +136,23 @@ export function ProfileModal({ user, settings, onSave, onClose }: ProfileModalPr
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    stopPreview();
     setError(null);
     setSavedNotice(false);
     setSaving(true);
     try {
-      const payload: { name?: string; mobile?: string; username?: string; avatarUrl?: string } = {};
+      const payload: {
+        name?: string;
+        mobile?: string;
+        username?: string;
+        avatarUrl?: string;
+        ringtone?: string;
+      } = {};
       if (settings.allowNameChange) payload.name = name.trim();
       if (settings.allowMobileChange) payload.mobile = mobile.trim();
       payload.username = username.trim().replace(/^@+/, '').toLowerCase();
       if (settings.allowAvatarChange) payload.avatarUrl = avatarUrl;
+      payload.ringtone = ringtone;
       await onSave(payload);
       setSavedNotice(true);
     } catch (err) {
@@ -86,15 +170,17 @@ export function ProfileModal({ user, settings, onSave, onClose }: ProfileModalPr
       aria-label="Edit profile"
     >
       <div className="w-full max-w-md bg-white rounded-2xl border border-[#E2E8E3] shadow-xl overflow-hidden max-h-[92vh] flex flex-col">
-        {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-[#E2E8E3]">
           <div>
-            <h2 className="font-display text-lg font-bold text-[#111816]">Your Profile</h2>
+            <h2 className="font-display text-lg font-bold text-[#111816]">Your Profile &amp; Sound</h2>
             <p className="text-xs text-[#56635C]">ID: {user.userId}</p>
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              stopPreview();
+              onClose();
+            }}
             aria-label="Close profile"
             className="h-9 w-9 rounded-lg flex items-center justify-center text-[#56635C] hover:text-[#111816] hover:bg-[#EEF3EF] transition-colors cursor-pointer"
           >
@@ -177,9 +263,6 @@ export function ProfileModal({ user, settings, onSave, onClose }: ProfileModalPr
                 className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-[#D4DDD6] bg-[#F8FAF8] disabled:opacity-60 text-sm text-[#111816] focus:outline-none focus:border-[#16A34A] focus:bg-white transition-colors"
               />
             </div>
-            {!settings.allowNameChange && (
-              <p className="text-[11px] text-[#738079] mt-1">Name editing is currently disabled by admin.</p>
-            )}
           </div>
 
           {/* Username */}
@@ -219,9 +302,58 @@ export function ProfileModal({ user, settings, onSave, onClose }: ProfileModalPr
                 className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-[#D4DDD6] bg-[#F8FAF8] disabled:opacity-60 text-sm text-[#111816] font-mono tabular-nums focus:outline-none focus:border-[#16A34A] focus:bg-white transition-colors"
               />
             </div>
-            {!settings.allowMobileChange && (
-              <p className="text-[11px] text-[#738079] mt-1">Mobile number editing is disabled by admin.</p>
-            )}
+          </div>
+
+          {/* Ringtone Selector */}
+          <div className="pt-2 border-t border-[#EEF2EE] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <label htmlFor="profile-ringtone" className="flex items-center gap-1.5 text-xs font-semibold text-[#111816]">
+                <Music className="h-3.5 w-3.5 text-[#16A34A]" />
+                <span>Incoming Call Ringtone</span>
+              </label>
+              <button
+                type="button"
+                onClick={handleTogglePreview}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#16A34A] hover:underline cursor-pointer"
+              >
+                {previewing ? <Square className="h-3 w-3 fill-current" /> : <Play className="h-3 w-3 fill-current" />}
+                <span>{previewing ? 'Stop' : 'Preview'}</span>
+              </button>
+            </div>
+            <select
+              id="profile-ringtone"
+              value={ringtone}
+              onChange={(e) => {
+                stopPreview();
+                setRingtone(e.target.value);
+              }}
+              className="w-full h-11 px-3.5 rounded-xl border border-[#D4DDD6] bg-[#F8FAF8] text-sm text-[#111816] focus:outline-none focus:border-[#16A34A] focus:bg-white"
+            >
+              {BUILTIN_RINGTONES.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.label}
+                </option>
+              ))}
+              {ringtone.startsWith('custom:') && (
+                <option value={ringtone}>{customRingtoneName || 'Custom Uploaded Ringtone'}</option>
+              )}
+            </select>
+            <input
+              ref={toneInputRef}
+              type="file"
+              accept="audio/*"
+              className="hidden"
+              onChange={handleRingtoneUpload}
+            />
+            <button
+              type="button"
+              disabled={uploadingTone}
+              onClick={() => toneInputRef.current?.click()}
+              className="w-full h-9 rounded-xl border border-dashed border-[#C7D3CA] hover:border-[#16A34A] bg-[#F8FAF8] hover:bg-[#F0FDF4] text-xs font-medium text-[#37423C] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>{uploadingTone ? 'Uploading audio...' : 'Upload custom ringtone (MP3 / WAV / OGG)'}</span>
+            </button>
           </div>
 
           {error && (
@@ -233,14 +365,17 @@ export function ProfileModal({ user, settings, onSave, onClose }: ProfileModalPr
           {savedNotice && (
             <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-3.5 py-2.5 text-xs text-[#166534] flex items-center gap-1.5">
               <Check className="h-3.5 w-3.5" />
-              <span>Profile saved successfully.</span>
+              <span>Profile and ringtone saved.</span>
             </div>
           )}
 
           <div className="flex items-center justify-end gap-2.5 pt-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => {
+                stopPreview();
+                onClose();
+              }}
               className="px-4 py-2.5 rounded-xl text-sm font-medium text-[#56635C] hover:text-[#111816] hover:bg-[#EEF3EF] transition-colors cursor-pointer"
             >
               Close

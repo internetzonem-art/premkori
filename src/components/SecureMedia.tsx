@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Maximize2, X } from 'lucide-react';
+import { Download, Maximize2, X } from 'lucide-react';
 import type { MediaType } from '../types';
 import { formatDuration } from '../lib/format';
 
@@ -9,6 +9,7 @@ interface SecureMediaProps {
   mediaType: Exclude<MediaType, 'text'>;
   mediaName?: string;
   durationSec?: number;
+  allowDownload?: boolean;
 }
 
 export function SecureMedia({
@@ -17,6 +18,7 @@ export function SecureMedia({
   mediaType,
   mediaName,
   durationSec,
+  allowDownload = false,
 }: SecureMediaProps) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -115,24 +117,50 @@ export function SecureMedia({
 
   if (mediaType === 'video') {
     return (
-      <video
-        src={objectUrl}
-        controls
-        playsInline
-        preload="metadata"
-        className="max-h-72 w-full max-w-[300px] rounded-xl bg-black"
-      />
+      <div className="space-y-1.5">
+        <video
+          src={objectUrl}
+          controls
+          playsInline
+          preload="metadata"
+          className="max-h-72 w-full max-w-[300px] rounded-xl bg-black"
+        />
+        {allowDownload && (
+          <a
+            href={objectUrl}
+            download={mediaName || `premkori-${mediaId}.webm`}
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#16A34A] hover:underline"
+          >
+            <Download className="h-3 w-3" />
+            <span>Download video</span>
+          </a>
+        )}
+      </div>
     );
   }
 
   return (
     <div className="flex flex-col gap-1 min-w-[220px] max-w-[280px]">
       <audio src={objectUrl} controls preload="metadata" className="w-full h-9" />
-      {typeof durationSec === 'number' && durationSec > 0 && (
-        <span className="text-[10px] font-mono tabular-nums text-[#56635C]">
-          Voice note · {formatDuration(durationSec)}
-        </span>
-      )}
+      <div className="flex items-center justify-between gap-2">
+        {typeof durationSec === 'number' && durationSec > 0 ? (
+          <span className="text-[10px] font-mono tabular-nums text-[#56635C]">
+            {formatDuration(durationSec)}
+          </span>
+        ) : (
+          <span />
+        )}
+        {allowDownload && (
+          <a
+            href={objectUrl}
+            download={mediaName || `premkori-${mediaId}.webm`}
+            className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#16A34A] hover:underline"
+          >
+            <Download className="h-3 w-3" />
+            <span>Download</span>
+          </a>
+        )}
+      </div>
     </div>
   );
 }

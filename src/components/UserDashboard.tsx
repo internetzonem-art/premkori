@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
   ArrowLeft,
   Ban,
   Bell,
   BellOff,
   Check,
   CheckCheck,
+  ChevronDown,
   Film,
   Image as ImageIcon,
+  Lock,
+  LockOpen,
   LogOut,
   MessageSquare,
   Mic,
+  MoreVertical,
+  Pencil,
   Phone,
   PhoneIncoming,
   PhoneMissed,
@@ -44,10 +51,11 @@ import {
   requestNotificationAccess,
   showMessageNotification,
 } from '../lib/notifications';
+import { resolveEffectiveRingtone, unlockRingtoneAudio } from '../lib/ringtones';
 import { PremkoriLogoIcon } from './BrandMark';
 import { Avatar } from './Avatar';
 import { ProfileModal } from './ProfileModal';
-import { CallOverlay, type ActiveCallState } from './CallOverlay';
+import { CallOverlay, type ActiveCallState, type NetworkQuality } from './CallOverlay';
 import { SecureMedia } from './SecureMedia';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -59,6 +67,8 @@ interface UserDashboardProps {
   onSettingsUpdated: (settings: AppSettings) => void;
   onLogout: () => void;
 }
+
+type ChatFilter = 'all' | 'unread' | 'archived' | 'locked';
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
@@ -75,6 +85,18 @@ function messagePreviewText(msg: ChatMessage): string {
   return msg.text;
 }
 
+function detectInitialNetworkQuality(): NetworkQuality {
+  const conn = (navigator as unknown as { connection?: { effectiveType?: string; downlink?: number } }).connection;
+  if (!conn) return 'standard';
+  if (conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g' || conn.effectiveType === '3g' || (conn.downlink && conn.downlink < 1.0)) {
+    return 'saver';
+  }
+  if (conn.downlink && conn.downlink >= 3.5) {
+    return 'hd';
+  }
+  return 'standard';
+}
+
 export function UserDashboard({
   token,
   user,
@@ -84,6 +106,7 @@ export function UserDashboard({
   onLogout,
 }: UserDashboardProps) {
   const [activeTab, setActiveTab] = useState<'chats' | 'calls'>('chats');
+  const [chatFilter, setChatFilter] = useState<ChatFilter>('all');
   const [contacts, setContacts] = useState<ContactSummary[]>([]);
   const [calls, setCalls] = useState<CallLog[]>([]);
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
@@ -93,11 +116,25 @@ export function UserDashboard({
   const [searchResults, setSearchResults] = useState<SearchUserResult[]>([]);
   const [searchingUsers, setSearchingUsers] = useState(false);
   const [draft, setDraft] = useState('');
+  const [editingMessage, setEditingMessage] = useState<ChatMessage | null>(null);
   const [sending, setSending] = useState(false);
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [typingByUser, setTypingByUser] = useState<Record<string, boolean>>({});
   const [profileOpen, setProfileOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [openMenuPeerId, setOpenMenuPeerId] = useState<string | null>(null);
+  const [openMsgMenuId, setOpenMsgMenuId] = useState<string | null>(null);
+
+  // Chat Lock PIN state
+  const [lockedUnlocked, setLockedUnlocked] = useState(false);
+  const [pinModal, setPinModal] = useState<{
+    mode: 'unlock_tab' | 'lock_chat' | 'unlock_chat';
+    peerId?: string;
+    peerName?: string;
+  } | null>(null);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'denied',
   );
@@ -123,16 +160,21 @@ export function UserDashboard({
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [micMuted, setMicMuted] = useState(false);
   const [cameraOff, setCameraOff] = useState(false);
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const [speakerMode, setSpeakerMode] = useState<'loud' | 'normal'>('loud');
+  const [networkQuality, setNetworkQuality] = useState<NetworkQuality>('standard');
 
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const pendingOfferRef = useRef<RTCSessionDescriptionInit | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
   const activeCallRef = useRef<ActiveCallState | null>(null);
   const selectedPeerRef = useRef<string | null>(null);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const endScrollRef = useRef<HTMLDivElement | null>(null);
+  const prevStatsRef = useRef<{ lost: number; sent: number }>({ lost: 0, sent: 0 });
 
   activeCallRef.current = activeCall;
   selectedPeerRef.current = selectedPeerId;
@@ -152,24 +194,101 @@ export function UserDashboard({
 
   // Keep unread count in browser tab title
   useEffect(() => {
-    const totalUnread = contacts.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
+    const totalUnread = contacts
+      .filter((c) => !c.isLocked && !c.isArchived)
+      .reduce((sum, c) => sum + (c.unreadCount || 0), 0);
     document.title = totalUnread > 0 ? `(${totalUnread}) PREMKORI` : 'PREMKORI';
     return () => {
       document.title = 'PREMKORI';
     };
   }, [contacts]);
 
-  // Monitor network connectivity
+  // Monitor network connectivity & unlock browser audio autoplay on first interaction
   useEffect(() => {
     const onOnline = () => setIsNetOnline(true);
     const onOffline = () => setIsNetOnline(false);
+    const onGesture = () => unlockRingtoneAudio();
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    window.addEventListener('pointerdown', onGesture, { once: true });
+    window.addEventListener('keydown', onGesture, { once: true });
+    window.addEventListener('touchstart', onGesture, { once: true });
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('pointerdown', onGesture);
+      window.removeEventListener('keydown', onGesture);
+      window.removeEventListener('touchstart', onGesture);
     };
   }, []);
+
+  // Adaptive Video Call Quality based on network conditions & WebRTC packet loss
+  useEffect(() => {
+    if (!activeCall || activeCall.callType !== 'video' || activeCall.phase !== 'connected') {
+      return;
+    }
+
+    const applyQuality = async (quality: NetworkQuality) => {
+      setNetworkQuality(quality);
+      const pc = pcRef.current;
+      if (!pc) return;
+      const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+      if (!videoSender || !videoSender.getParameters || !videoSender.setParameters) return;
+      try {
+        const params = videoSender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        if (quality === 'saver') {
+          params.encodings[0].maxBitrate = 250_000;
+          params.encodings[0].scaleResolutionDownBy = 2.0;
+        } else if (quality === 'standard') {
+          params.encodings[0].maxBitrate = 650_000;
+          params.encodings[0].scaleResolutionDownBy = 1.25;
+        } else {
+          params.encodings[0].maxBitrate = 1_400_000;
+          params.encodings[0].scaleResolutionDownBy = 1.0;
+        }
+        await videoSender.setParameters(params);
+      } catch {
+        // Ignore if browser rejects dynamic bitrate update
+      }
+    };
+
+    const initial = detectInitialNetworkQuality();
+    applyQuality(initial);
+
+    const monitor = setInterval(async () => {
+      const pc = pcRef.current;
+      if (!pc) return;
+      try {
+        const stats = await pc.getStats();
+        let lost = 0;
+        let sent = 0;
+        stats.forEach((report) => {
+          if (report.type === 'outbound-rtp' && report.kind === 'video') {
+            sent += report.packetsSent || 0;
+          }
+          if (report.type === 'remote-inbound-rtp' && report.kind === 'video') {
+            lost += report.packetsLost || 0;
+          }
+        });
+        const deltaSent = Math.max(0, sent - prevStatsRef.current.sent);
+        const deltaLost = Math.max(0, lost - prevStatsRef.current.lost);
+        prevStatsRef.current = { lost, sent };
+        if (deltaSent > 5) {
+          const lossRatio = deltaLost / (deltaSent + deltaLost);
+          if (lossRatio > 0.08) applyQuality('saver');
+          else if (lossRatio > 0.025) applyQuality('standard');
+          else applyQuality(detectInitialNetworkQuality() === 'saver' ? 'standard' : 'hd');
+        }
+      } catch {
+        // Ignore stats failure
+      }
+    }, 5000);
+
+    return () => clearInterval(monitor);
+  }, [activeCall]);
 
   const fetchContacts = useCallback(async () => {
     const res = await fetch('/api/contacts', { headers: { Authorization: `Bearer ${token}` } });
@@ -215,6 +334,8 @@ export function UserDashboard({
   useEffect(() => {
     if (selectedPeerId) {
       fetchMessages(selectedPeerId);
+      setEditingMessage(null);
+      setDraft('');
     }
   }, [selectedPeerId, fetchMessages]);
 
@@ -222,7 +343,7 @@ export function UserDashboard({
     endScrollRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, selectedPeerId]);
 
-  // Debounced username/ID discovery search
+  // Debounced username/ID search
   useEffect(() => {
     const q = searchQuery.trim().replace(/^@+/, '');
     if (q.length < 2) {
@@ -251,6 +372,17 @@ export function UserDashboard({
     };
   }, [searchQuery, token]);
 
+  // Close contact & message context menus on outside click
+  useEffect(() => {
+    if (!openMenuPeerId && !openMsgMenuId) return;
+    const close = () => {
+      setOpenMenuPeerId(null);
+      setOpenMsgMenuId(null);
+    };
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [openMenuPeerId, openMsgMenuId]);
+
   // Call elapsed timer
   useEffect(() => {
     if (!activeCall || activeCall.phase !== 'connected' || !activeCall.startedAtMs) {
@@ -276,12 +408,15 @@ export function UserDashboard({
       localStreamRef.current.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
     }
+    remoteStreamRef.current = null;
     setLocalStream(null);
     setRemoteStream(null);
     setMicMuted(false);
     setCameraOff(false);
+    setFacingMode('user');
     pendingOfferRef.current = null;
     pendingIceRef.current = [];
+    prevStatsRef.current = { lost: 0, sent: 0 };
   }, []);
 
   const endCallLocally = useCallback(
@@ -315,6 +450,7 @@ export function UserDashboard({
 
     pc.ontrack = (e) => {
       if (e.streams && e.streams[0]) {
+        remoteStreamRef.current = e.streams[0];
         setRemoteStream(e.streams[0]);
       }
     };
@@ -322,14 +458,21 @@ export function UserDashboard({
     return pc;
   }, []);
 
-  const acquireMedia = useCallback(async (callType: CallType) => {
+  const acquireMedia = useCallback(async (callType: CallType, face: 'user' | 'environment' = 'user') => {
     if (!navigator.mediaDevices?.getUserMedia) {
       return { stream: null, notice: 'Camera/microphone API is unavailable in this browser.' };
     }
+    const q = detectInitialNetworkQuality();
+    const videoConstraint: MediaTrackConstraints =
+      q === 'saver'
+        ? { width: { ideal: 426 }, height: { ideal: 240 }, frameRate: { ideal: 15, max: 20 }, facingMode: face }
+        : q === 'standard'
+          ? { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24, max: 30 }, facingMode: face }
+          : { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, facingMode: face };
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: callType === 'video',
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: callType === 'video' ? videoConstraint : false,
       });
       localStreamRef.current = stream;
       setLocalStream(stream);
@@ -349,7 +492,7 @@ export function UserDashboard({
     }
   }, []);
 
-  // Connect real-time WebSocket with auto-reconnect on tab resume / network recovery
+  // Connect real-time WebSocket
   useEffect(() => {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
@@ -357,7 +500,10 @@ export function UserDashboard({
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
-      if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
+      if (
+        wsRef.current &&
+        (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)
+      ) {
         return;
       }
       const ws = new WebSocket(wsUrl);
@@ -409,17 +555,6 @@ export function UserDashboard({
                     }
                   : c,
               ),
-            );
-            setPendingPeer((prev) =>
-              prev && prev.userId === updated.userId
-                ? {
-                    ...prev,
-                    name: updated.name,
-                    username: updated.username,
-                    avatarUrl: updated.avatarUrl,
-                    isActive: updated.isActive,
-                  }
-                : prev,
             );
           }
           return;
@@ -474,18 +609,17 @@ export function UserDashboard({
                   c.userId === peerId
                     ? {
                         ...c,
-                        lastMessageText: preview,
+                        lastMessageText: c.isLocked ? 'Locked chat' : preview,
                         lastMessageAt: msg.sentAt,
                         lastMessageIsDeleted: false,
                         lastMessageSenderId: msg.senderId,
-                        lastMessageMediaType: msg.mediaType || 'text',
+                        lastMessageMediaType: c.isLocked ? 'text' : msg.mediaType || 'text',
                         unreadCount: addUnread ? c.unreadCount + 1 : c.unreadCount,
                       }
                     : c,
                 )
                 .sort((a, b) => (b.lastMessageAt || '').localeCompare(a.lastMessageAt || ''));
             }
-            // Brand new incoming conversation from someone who searched our username
             if (isIncoming && senderProfile) {
               const newContact: ContactSummary = {
                 userId: senderProfile.userId,
@@ -502,15 +636,15 @@ export function UserDashboard({
                 lastMessageSenderId: msg.senderId,
                 lastMessageMediaType: msg.mediaType || 'text',
                 unreadCount: addUnread ? 1 : 0,
+                isArchived: false,
+                isLocked: false,
               };
               return [newContact, ...prev];
             }
-            // Outgoing message to a newly discovered contact
             fetchContacts();
             return prev;
           });
 
-          // Sound + OS/ServiceWorker Notification for incoming messages
           if (isIncoming) {
             playMessageChime();
             const senderName = senderProfile?.name || peerId;
@@ -524,6 +658,21 @@ export function UserDashboard({
           return;
         }
 
+        if (type === 'message:edited') {
+          const msg = data.message as ChatMessage;
+          if (!msg) return;
+          setMessages((prev) => prev.map((m) => (m.messageId === msg.messageId ? msg : m)));
+          const peerId = msg.senderId === user.userId ? msg.receiverId : msg.senderId;
+          setContacts((prev) =>
+            prev.map((c) =>
+              c.userId === peerId && c.lastMessageAt === msg.sentAt && !c.isLocked
+                ? { ...c, lastMessageText: messagePreviewText(msg) }
+                : c,
+            ),
+          );
+          return;
+        }
+
         if (type === 'message:deleted') {
           const msg = data.message as ChatMessage;
           if (!msg) return;
@@ -531,11 +680,20 @@ export function UserDashboard({
           const peerId = msg.senderId === user.userId ? msg.receiverId : msg.senderId;
           setContacts((prev) =>
             prev.map((c) =>
-              c.userId === peerId && c.lastMessageAt === msg.sentAt
+              c.userId === peerId && c.lastMessageAt === msg.sentAt && !c.isLocked
                 ? { ...c, lastMessageText: 'This message was deleted', lastMessageIsDeleted: true }
                 : c,
             ),
           );
+          return;
+        }
+
+        if (type === 'message:deleted_for_me') {
+          const messageId = String(data.messageId || '');
+          if (messageId) {
+            setMessages((prev) => prev.filter((m) => m.messageId !== messageId));
+            fetchContacts();
+          }
           return;
         }
 
@@ -576,7 +734,7 @@ export function UserDashboard({
 
           pendingOfferRef.current = data.offer as RTCSessionDescriptionInit;
           pendingIceRef.current = [];
-          playMessageChime();
+          setSpeakerMode(callType === 'video' ? 'loud' : 'normal');
           if (document.hidden) {
             showMessageNotification(
               fromName,
@@ -684,6 +842,113 @@ export function UserDashboard({
     }
   };
 
+  // Chat Filter Click Handler (prompts PIN for Locked tab)
+  const handleSelectFilter = (next: ChatFilter) => {
+    if (next === 'locked' && !lockedUnlocked) {
+      if (!user.hasChatLockPin) {
+        showToast('Open any chat menu (⋮) → Lock Chat to set your PIN first.');
+        return;
+      }
+      setPinInput('');
+      setPinError(null);
+      setPinModal({ mode: 'unlock_tab' });
+      return;
+    }
+    setChatFilter(next);
+  };
+
+  // Chat Actions: Archive, Lock/Unlock, Delete
+  const handleToggleArchive = async (contact: ContactSummary) => {
+    setOpenMenuPeerId(null);
+    const res = await fetch(`/api/chats/${encodeURIComponent(contact.userId)}/archive`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ archived: !contact.isArchived }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setContacts((prev) =>
+        prev.map((c) => (c.userId === contact.userId ? { ...c, isArchived: data.isArchived } : c)),
+      );
+      showToast(data.isArchived ? 'Chat archived.' : 'Chat moved back to All.');
+    }
+  };
+
+  const handleDeleteChat = async (contact: ContactSummary) => {
+    setOpenMenuPeerId(null);
+    const res = await fetch(`/api/chats/${encodeURIComponent(contact.userId)}/delete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      setContacts((prev) => prev.filter((c) => c.userId !== contact.userId));
+      if (selectedPeerId === contact.userId) {
+        setSelectedPeerId(null);
+        setMessages([]);
+      }
+      showToast('Chat deleted from your list.');
+    }
+  };
+
+  const handlePinSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pinModal) return;
+    setPinError(null);
+    if (!/^\d{4,8}$/.test(pinInput.trim())) {
+      setPinError('Enter a 4 to 8 digit PIN.');
+      return;
+    }
+
+    if (pinModal.mode === 'unlock_tab') {
+      const res = await fetch('/api/chats/verify-pin', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ pin: pinInput.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPinError(data.error || 'Incorrect PIN.');
+        return;
+      }
+      setLockedUnlocked(true);
+      setChatFilter('locked');
+      setPinModal(null);
+      setPinInput('');
+      return;
+    }
+
+    if (pinModal.peerId) {
+      const wantLock = pinModal.mode === 'lock_chat';
+      const res = await fetch(`/api/chats/${encodeURIComponent(pinModal.peerId)}/lock`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ pin: pinInput.trim(), locked: wantLock }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPinError(data.error || 'Could not update chat lock.');
+        return;
+      }
+      if (data.user) onUserUpdated(data.user);
+      setContacts((prev) =>
+        prev.map((c) =>
+          c.userId === pinModal.peerId
+            ? { ...c, isLocked: wantLock, lastMessageText: wantLock ? 'Locked chat' : c.lastMessageText }
+            : c,
+        ),
+      );
+      if (wantLock && selectedPeerId === pinModal.peerId) {
+        setSelectedPeerId(null);
+      }
+      if (!wantLock) {
+        fetchContacts();
+      }
+      setPinModal(null);
+      setPinInput('');
+      showToast(wantLock ? 'Chat locked.' : 'Chat unlocked.');
+    }
+  };
+
   const openChatWithSearchUser = (u: SearchUserResult) => {
     const existing = contacts.find((c) => c.userId === u.userId);
     if (!existing) {
@@ -720,6 +985,8 @@ export function UserDashboard({
       return;
     }
 
+    setSpeakerMode(callType === 'video' ? 'loud' : 'normal');
+    setNetworkQuality(detectInitialNetworkQuality());
     const { stream, notice } = await acquireMedia(callType);
     setActiveCall({
       callId: '',
@@ -756,6 +1023,7 @@ export function UserDashboard({
     const cur = activeCallRef.current;
     if (!cur || !pendingOfferRef.current || !wsRef.current) return;
 
+    setNetworkQuality(detectInitialNetworkQuality());
     const { stream, notice } = await acquireMedia(cur.callType);
     const pc = createPeerConnection(cur.peerId, () => activeCallRef.current?.callId || cur.callId);
     if (stream) {
@@ -821,6 +1089,37 @@ export function UserDashboard({
     const nextOff = !cameraOff;
     tracks.forEach((t) => (t.enabled = !nextOff));
     setCameraOff(nextOff);
+  };
+
+  const flipCamera = async () => {
+    if (!localStreamRef.current || !navigator.mediaDevices?.getUserMedia) return;
+    const nextFace: 'user' | 'environment' = facingMode === 'user' ? 'environment' : 'user';
+    try {
+      const nextCamStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: nextFace } },
+        audio: false,
+      });
+      const newVideoTrack = nextCamStream.getVideoTracks()[0];
+      if (!newVideoTrack) return;
+      newVideoTrack.enabled = !cameraOff;
+
+      const pc = pcRef.current;
+      const videoSender = pc?.getSenders().find((s) => s.track?.kind === 'video');
+      if (videoSender) {
+        await videoSender.replaceTrack(newVideoTrack);
+      }
+
+      const oldTracks = localStreamRef.current.getVideoTracks();
+      oldTracks.forEach((t) => {
+        localStreamRef.current?.removeTrack(t);
+        t.stop();
+      });
+      localStreamRef.current.addTrack(newVideoTrack);
+      setLocalStream(new MediaStream(localStreamRef.current.getTracks()));
+      setFacingMode(nextFace);
+    } catch {
+      showToast('Could not switch camera on this device.');
+    }
   };
 
   const uploadAndSendMedia = async (
@@ -952,16 +1251,36 @@ export function UserDashboard({
     }
   };
 
-  const handleSendMessage = async (e: FormEvent) => {
+  const handleSendOrEditMessage = async (e: FormEvent) => {
     e.preventDefault();
     if (!selectedPeerId || !draft.trim() || sending) return;
     const text = draft.trim();
     setDraft('');
     setSending(true);
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'typing', peerId: selectedPeerId, isTyping: false }));
-    }
+
     try {
+      if (editingMessage) {
+        const res = await fetch(`/api/messages/${encodeURIComponent(editingMessage.messageId)}/edit`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ text }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          showToast(err.error || 'Could not edit message.');
+          setDraft(text);
+        } else {
+          const { message } = (await res.json()) as { message: ChatMessage };
+          setMessages((prev) => prev.map((m) => (m.messageId === message.messageId ? message : m)));
+          setEditingMessage(null);
+          showToast('Message edited.');
+        }
+        return;
+      }
+
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'typing', peerId: selectedPeerId, isTyping: false }));
+      }
       const res = await fetch('/api/messages', {
         method: 'POST',
         headers: authHeaders,
@@ -988,7 +1307,7 @@ export function UserDashboard({
 
   const handleDraftChange = (val: string) => {
     setDraft(val);
-    if (!selectedPeerId || wsRef.current?.readyState !== WebSocket.OPEN) return;
+    if (editingMessage || !selectedPeerId || wsRef.current?.readyState !== WebSocket.OPEN) return;
     wsRef.current.send(
       JSON.stringify({ type: 'typing', peerId: selectedPeerId, isTyping: val.trim().length > 0 }),
     );
@@ -1002,7 +1321,8 @@ export function UserDashboard({
     }, 2000);
   };
 
-  const handleDeleteMessage = async (messageId: string) => {
+  const handleDeleteForEveryone = async (messageId: string) => {
+    setOpenMsgMenuId(null);
     const res = await fetch(`/api/messages/${encodeURIComponent(messageId)}/delete`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
@@ -1014,6 +1334,31 @@ export function UserDashboard({
     }
     const { message } = (await res.json()) as { message: ChatMessage };
     setMessages((prev) => prev.map((m) => (m.messageId === message.messageId ? message : m)));
+    if (editingMessage?.messageId === messageId) {
+      setEditingMessage(null);
+      setDraft('');
+    }
+    fetchContacts();
+  };
+
+  const handleDeleteForMe = async (messageId: string) => {
+    setOpenMsgMenuId(null);
+    const res = await fetch(`/api/messages/${encodeURIComponent(messageId)}/delete-for-me`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.error || 'Could not delete message.');
+      return;
+    }
+    setMessages((prev) => prev.filter((m) => m.messageId !== messageId));
+    if (editingMessage?.messageId === messageId) {
+      setEditingMessage(null);
+      setDraft('');
+    }
+    fetchContacts();
+    showToast('Deleted for you.');
   };
 
   const handleSaveProfile = async (updates: {
@@ -1021,6 +1366,7 @@ export function UserDashboard({
     mobile?: string;
     username?: string;
     avatarUrl?: string;
+    ringtone?: string;
   }) => {
     const res = await fetch('/api/me', {
       method: 'PATCH',
@@ -1032,6 +1378,15 @@ export function UserDashboard({
     onUserUpdated(data.user);
     showToast('Profile updated.');
   };
+
+  const filteredContacts = useMemo(() => {
+    return contacts.filter((c) => {
+      if (chatFilter === 'locked') return Boolean(c.isLocked);
+      if (chatFilter === 'archived') return Boolean(c.isArchived) && !c.isLocked;
+      if (chatFilter === 'unread') return !c.isLocked && c.unreadCount > 0;
+      return !c.isLocked && !c.isArchived;
+    });
+  }, [contacts, chatFilter]);
 
   const selectedPeer = useMemo(() => {
     if (!selectedPeerId) return null;
@@ -1051,6 +1406,8 @@ export function UserDashboard({
   }, [user, contacts]);
 
   const isSearching = searchQuery.trim().replace(/^@+/, '').length >= 2;
+  const archivedCount = contacts.filter((c) => c.isArchived && !c.isLocked).length;
+  const lockedCount = contacts.filter((c) => c.isLocked).length;
 
   return (
     <div className="h-screen w-full flex flex-col bg-[#F4F6F4] overflow-hidden">
@@ -1060,13 +1417,12 @@ export function UserDashboard({
         </div>
       )}
 
-      {/* Main Split Workspace */}
       <div className="flex-1 flex min-h-0">
-        {/* LEFT SIDEBAR: Private Chats, Username Search & Calls */}
+        {/* LEFT SIDEBAR */}
         <aside
           className={`${
             selectedPeerId ? 'hidden md:flex' : 'flex'
-          } w-full md:w-[340px] lg:w-[380px] shrink-0 flex-col bg-white border-r border-[#E2E8E3] min-h-0`}
+          } w-full md:w-[340px] lg:w-[390px] shrink-0 flex-col bg-white border-r border-[#E2E8E3] min-h-0`}
         >
           {/* Sidebar Header */}
           <header className="h-16 px-4 border-b border-[#E2E8E3] flex items-center justify-between gap-2 shrink-0">
@@ -1089,11 +1445,7 @@ export function UserDashboard({
                     : 'text-[#56635C] hover:text-[#111816] hover:bg-[#EEF3EF]'
                 }`}
               >
-                {notifPerm === 'granted' ? (
-                  <Bell className="h-[18px] w-[18px]" />
-                ) : (
-                  <BellOff className="h-[18px] w-[18px]" />
-                )}
+                {notifPerm === 'granted' ? <Bell className="h-[18px] w-[18px]" /> : <BellOff className="h-[18px] w-[18px]" />}
               </button>
               <button
                 type="button"
@@ -1132,7 +1484,7 @@ export function UserDashboard({
             </div>
           </button>
 
-          {/* Username Search & Segmented Tabs */}
+          {/* Search, Chats/Calls Tabs & Filter Chips */}
           <div className="p-3 border-b border-[#EEF2EE] space-y-2.5 shrink-0">
             <div className="relative">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[#738079]" />
@@ -1156,33 +1508,58 @@ export function UserDashboard({
             </div>
 
             {!isSearching && (
-              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#EEF3EF]">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('chats')}
-                  className={`h-8 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    activeTab === 'chats'
-                      ? 'bg-white text-[#111816] shadow-xs'
-                      : 'text-[#56635C] hover:text-[#111816]'
-                  }`}
-                >
-                  Chats
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTab('calls');
-                    fetchCalls();
-                  }}
-                  className={`h-8 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    activeTab === 'calls'
-                      ? 'bg-white text-[#111816] shadow-xs'
-                      : 'text-[#56635C] hover:text-[#111816]'
-                  }`}
-                >
-                  Calls
-                </button>
-              </div>
+              <>
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#EEF3EF]">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('chats')}
+                    className={`h-8 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      activeTab === 'chats' ? 'bg-white text-[#111816] shadow-xs' : 'text-[#56635C] hover:text-[#111816]'
+                    }`}
+                  >
+                    Chats
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('calls');
+                      fetchCalls();
+                    }}
+                    className={`h-8 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      activeTab === 'calls' ? 'bg-white text-[#111816] shadow-xs' : 'text-[#56635C] hover:text-[#111816]'
+                    }`}
+                  >
+                    Calls
+                  </button>
+                </div>
+
+                {activeTab === 'chats' && (
+                  <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                    {(
+                      [
+                        { id: 'all', label: 'All' },
+                        { id: 'unread', label: 'Unread' },
+                        { id: 'archived', label: archivedCount > 0 ? `Archived (${archivedCount})` : 'Archived' },
+                        { id: 'locked', label: lockedCount > 0 ? `Locked (${lockedCount})` : 'Locked' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => handleSelectFilter(f.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer inline-flex items-center gap-1 ${
+                          chatFilter === f.id
+                            ? 'bg-[#E9F5EC] text-[#15803D]'
+                            : 'bg-[#F4F6F4] text-[#56635C] hover:text-[#111816]'
+                        }`}
+                      >
+                        {f.id === 'locked' && <Lock className="h-3 w-3" />}
+                        <span>{f.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -1194,9 +1571,7 @@ export function UserDashboard({
               ) : searchResults.length === 0 ? (
                 <div className="p-8 text-center">
                   <p className="text-sm font-medium text-[#37423C]">No matching username</p>
-                  <p className="text-xs text-[#738079] mt-1">
-                    Ask your friend for their exact @username or User ID.
-                  </p>
+                  <p className="text-xs text-[#738079] mt-1">Ask your friend for their exact @username or User ID.</p>
                 </div>
               ) : (
                 searchResults.map((u) => (
@@ -1217,77 +1592,164 @@ export function UserDashboard({
                 ))
               )
             ) : activeTab === 'chats' ? (
-              contacts.length === 0 ? (
+              filteredContacts.length === 0 ? (
                 <div className="p-8 text-center">
-                  <p className="text-sm font-medium text-[#37423C]">No chats yet</p>
+                  <p className="text-sm font-medium text-[#37423C]">
+                    {chatFilter === 'archived'
+                      ? 'No archived chats'
+                      : chatFilter === 'locked'
+                        ? 'No locked chats'
+                        : chatFilter === 'unread'
+                          ? 'No unread messages'
+                          : 'No chats yet'}
+                  </p>
                   <p className="text-xs text-[#738079] mt-1 leading-relaxed">
-                    Type a friend&apos;s <span className="font-mono">@username</span> in the search bar above to find them and send a message.
+                    {chatFilter === 'all'
+                      ? 'Type a friend’s @username in the search bar above to start a chat.'
+                      : 'Use the ⋮ menu on any chat row to archive, lock, or delete.'}
                   </p>
                 </div>
               ) : (
-                contacts.map((contact) => {
+                filteredContacts.map((contact) => {
                   const isSelected = contact.userId === selectedPeerId;
                   const isTyping = typingByUser[contact.userId];
+                  const menuOpen = openMenuPeerId === contact.userId;
                   return (
-                    <button
+                    <div
                       key={contact.userId}
-                      type="button"
-                      onClick={() => {
-                        setPendingPeer(null);
-                        setSelectedPeerId(contact.userId);
-                      }}
-                      className={`w-full px-4 py-3.5 min-h-[68px] flex items-center gap-3 text-left transition-colors cursor-pointer ${
+                      className={`relative flex items-center px-3 py-2.5 min-h-[68px] transition-colors ${
                         isSelected ? 'bg-[#E9F5EC]' : 'hover:bg-[#F5F8F5]'
                       }`}
                     >
-                      <Avatar
-                        name={contact.name}
-                        src={contact.avatarUrl}
-                        size="md"
-                        showOnline
-                        isOnline={contact.isOnline}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-baseline justify-between gap-2">
-                          <span className="text-sm font-semibold text-[#111816] truncate">
-                            {contact.name}
-                          </span>
-                          <span className="text-[11px] font-mono tabular-nums text-[#738079] shrink-0">
-                            {contact.lastMessageAt ? formatClockTime(contact.lastMessageAt) : ''}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2 mt-0.5">
-                          <p
-                            className={`text-xs truncate ${
-                              isTyping
-                                ? 'text-[#16A34A] font-medium'
-                                : contact.lastMessageIsDeleted
-                                  ? 'italic text-[#738079]'
-                                  : 'text-[#56635C]'
-                            }`}
-                          >
-                            {isTyping
-                              ? 'Typing...'
-                              : contact.lastMessageText ||
-                                formatLastSeen(contact.lastSeen, contact.isOnline)}
-                          </p>
-                          {contact.unreadCount > 0 && (
-                            <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#16A34A] text-white text-[11px] font-semibold font-mono tabular-nums flex items-center justify-center shrink-0">
-                              {contact.unreadCount}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingPeer(null);
+                          setSelectedPeerId(contact.userId);
+                        }}
+                        className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+                      >
+                        <Avatar
+                          name={contact.name}
+                          src={contact.avatarUrl}
+                          size="md"
+                          showOnline
+                          isOnline={contact.isOnline}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className="text-sm font-semibold text-[#111816] truncate flex items-center gap-1">
+                              {contact.isLocked && <Lock className="h-3 w-3 text-[#56635C] shrink-0" />}
+                              <span className="truncate">{contact.name}</span>
                             </span>
-                          )}
+                            <span className="text-[11px] font-mono tabular-nums text-[#738079] shrink-0">
+                              {contact.lastMessageAt ? formatClockTime(contact.lastMessageAt) : ''}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 mt-0.5">
+                            <p
+                              className={`text-xs truncate ${
+                                isTyping
+                                  ? 'text-[#16A34A] font-medium'
+                                  : contact.lastMessageIsDeleted
+                                    ? 'italic text-[#738079]'
+                                    : 'text-[#56635C]'
+                              }`}
+                            >
+                              {isTyping
+                                ? 'Typing...'
+                                : contact.lastMessageText || formatLastSeen(contact.lastSeen, contact.isOnline)}
+                            </p>
+                            {contact.unreadCount > 0 && (
+                              <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#16A34A] text-white text-[11px] font-semibold font-mono tabular-nums flex items-center justify-center shrink-0">
+                                {contact.unreadCount}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    </button>
+                      </button>
+
+                      {/* Contact Actions Trigger (Archive / Lock / Delete Chat) */}
+                      <button
+                        type="button"
+                        aria-label={`Chat options for ${contact.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpenMenuPeerId(menuOpen ? null : contact.userId);
+                        }}
+                        className="ml-1 h-8 w-8 rounded-lg flex items-center justify-center text-[#738079] hover:text-[#111816] hover:bg-black/5 cursor-pointer shrink-0"
+                      >
+                        <MoreVertical className="h-4 w-4" />
+                      </button>
+
+                      {menuOpen && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-3 top-12 z-30 w-44 rounded-xl bg-white border border-[#E2E8E3] shadow-lg py-1 text-xs font-medium text-[#111816]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleToggleArchive(contact)}
+                            className="w-full px-3.5 py-2 flex items-center gap-2 hover:bg-[#F4F6F4] cursor-pointer text-left"
+                          >
+                            {contact.isArchived ? (
+                              <>
+                                <ArchiveRestore className="h-3.5 w-3.5 text-[#56635C]" />
+                                <span>Unarchive Chat</span>
+                              </>
+                            ) : (
+                              <>
+                                <Archive className="h-3.5 w-3.5 text-[#56635C]" />
+                                <span>Archive Chat</span>
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenMenuPeerId(null);
+                              setPinInput('');
+                              setPinError(null);
+                              setPinModal({
+                                mode: contact.isLocked ? 'unlock_chat' : 'lock_chat',
+                                peerId: contact.userId,
+                                peerName: contact.name,
+                              });
+                            }}
+                            className="w-full px-3.5 py-2 flex items-center gap-2 hover:bg-[#F4F6F4] cursor-pointer text-left"
+                          >
+                            {contact.isLocked ? (
+                              <>
+                                <LockOpen className="h-3.5 w-3.5 text-[#56635C]" />
+                                <span>Unlock Chat</span>
+                              </>
+                            ) : (
+                              <>
+                                <Lock className="h-3.5 w-3.5 text-[#56635C]" />
+                                <span>Lock Chat</span>
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteChat(contact)}
+                            className="w-full px-3.5 py-2 flex items-center gap-2 text-[#DC2626] hover:bg-[#FEF2F2] cursor-pointer text-left"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>Delete Chat</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   );
                 })
               )
             ) : calls.length === 0 ? (
               <div className="p-8 text-center">
                 <p className="text-sm font-medium text-[#37423C]">No recent calls</p>
-                <p className="text-xs text-[#738079] mt-1">
-                  Open any chat and tap the phone or video icon to start a call.
-                </p>
+                <p className="text-xs text-[#738079] mt-1">Open any chat and tap the phone or video icon to start a call.</p>
               </div>
             ) : (
               calls.map((c) => {
@@ -1330,11 +1792,7 @@ export function UserDashboard({
                         aria-label={`Call ${info.name}`}
                         className="h-10 w-10 rounded-xl flex items-center justify-center text-[#16A34A] hover:bg-[#E9F5EC] transition-colors cursor-pointer shrink-0"
                       >
-                        {c.callType === 'video' ? (
-                          <Video className="h-5 w-5" />
-                        ) : (
-                          <Phone className="h-4 w-4" />
-                        )}
+                        {c.callType === 'video' ? <Video className="h-5 w-5" /> : <Phone className="h-4 w-4" />}
                       </button>
                     )}
                   </div>
@@ -1343,11 +1801,8 @@ export function UserDashboard({
             )}
           </div>
 
-          {/* Clean footer: NO admin button shown once a user is logged in */}
           <footer className="h-12 px-4 border-t border-[#E2E8E3] bg-white flex items-center justify-between text-[11px] text-[#738079] shrink-0">
-            <span className="truncate">
-              {contacts.filter((c) => c.isOnline).length} online
-            </span>
+            <span className="truncate">{contacts.filter((c) => c.isOnline).length} online</span>
             <PWAInstallButton compact />
           </footer>
         </aside>
@@ -1361,19 +1816,10 @@ export function UserDashboard({
           {!selectedPeer ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
               <PremkoriLogoIcon size={64} className="mb-5" />
-              <h1 className="font-display text-2xl font-bold text-[#111816] tracking-tight">
-                PREMKORI
-              </h1>
+              <h1 className="font-display text-2xl font-bold text-[#111816] tracking-tight">PREMKORI</h1>
               <p className="text-sm text-[#56635C] max-w-sm mt-2 leading-relaxed">
-                Search a friend&apos;s <span className="font-mono">@username</span> on the left to start chatting, sending photos/videos/voice notes, or calling.
+                Search a friend&apos;s <span className="font-mono">@username</span> on the left to chat, send photos, videos, voice notes, or call.
               </p>
-              <div className="mt-6 flex flex-wrap items-center justify-center gap-3 text-xs text-[#6B7770]">
-                <span>1-to-1 Video &amp; Voice</span>
-                <span aria-hidden="true">·</span>
-                <span>Photo &amp; Video Chat</span>
-                <span aria-hidden="true">·</span>
-                <span>Voice Notes</span>
-              </div>
             </div>
           ) : (
             <>
@@ -1388,13 +1834,7 @@ export function UserDashboard({
                   >
                     <ArrowLeft className="h-5 w-5" />
                   </button>
-                  <Avatar
-                    name={selectedPeer.name}
-                    src={selectedPeer.avatarUrl}
-                    size="sm"
-                    showOnline
-                    isOnline={selectedPeer.isOnline}
-                  />
+                  <Avatar name={selectedPeer.name} src={selectedPeer.avatarUrl} size="sm" showOnline isOnline={selectedPeer.isOnline} />
                   <div className="min-w-0">
                     <h2 className="font-display text-sm sm:text-base font-bold text-[#111816] truncate leading-tight">
                       {selectedPeer.name}
@@ -1413,7 +1853,7 @@ export function UserDashboard({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
                     onClick={() => startCall(selectedPeer, 'voice')}
@@ -1442,42 +1882,41 @@ export function UserDashboard({
                     <div className="h-12 w-12 rounded-2xl bg-white/80 border border-[#E2E8E3] flex items-center justify-center text-[#16A34A] mb-3">
                       <MessageSquare className="h-5 w-5" />
                     </div>
-                    <p className="text-sm font-medium text-[#37423C]">
-                      Start chatting with {selectedPeer.name}
-                    </p>
-                    <p className="text-xs text-[#6B7770] mt-1">
-                      Send text, photo, video, or a voice note below.
-                    </p>
+                    <p className="text-sm font-medium text-[#37423C]">Start chatting with {selectedPeer.name}</p>
+                    <p className="text-xs text-[#6B7770] mt-1">Send text, photo, video, or a voice note below.</p>
                   </div>
                 ) : (
                   messages.map((msg) => {
                     const isMine = msg.senderId === user.userId;
                     const mediaType: MediaType = msg.mediaType || 'text';
+                    const msgMenuOpen = openMsgMenuId === msg.messageId;
                     return (
-                      <div
-                        key={msg.messageId}
-                        className={`flex ${isMine ? 'justify-end' : 'justify-start'} group`}
-                      >
-                        <div className="flex items-end gap-1.5 max-w-[85%] sm:max-w-[70%] lg:max-w-[58%]">
-                          {isMine && !msg.isDeleted && settings.allowMessageDelete && (
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteMessage(msg.messageId)}
-                              title="Delete message"
-                              aria-label="Delete message"
-                              className="opacity-0 group-hover:opacity-100 focus:opacity-100 h-7 w-7 rounded-lg flex items-center justify-center text-[#738079] hover:text-[#DC2626] hover:bg-white/80 transition-all cursor-pointer shrink-0"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-
+                      <div key={msg.messageId} className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}>
+                        <div className="relative max-w-[85%] sm:max-w-[70%] lg:max-w-[58%]">
                           <div
                             className={`rounded-2xl px-3 py-2 shadow-[0_1px_1px_rgba(0,0,0,0.06)] ${
-                              isMine
-                                ? 'bg-[#DCF8C6] text-[#11301C] rounded-br-sm'
-                                : 'bg-white text-[#111816] rounded-bl-sm'
-                            }`}
+                              isMine ? 'bg-[#DCF8C6] text-[#11301C] rounded-br-sm' : 'bg-white text-[#111816] rounded-bl-sm'
+                            } ${!msg.isDeleted ? 'pr-7' : ''}`}
                           >
+                            {!msg.isDeleted && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenMsgMenuId((cur) => (cur === msg.messageId ? null : msg.messageId));
+                                }}
+                                aria-label="Message options"
+                                title="Message options"
+                                className={`absolute top-1 right-1 h-6 w-6 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                                  isMine
+                                    ? 'text-[#396444]/80 hover:text-[#11301C] hover:bg-black/5'
+                                    : 'text-[#738079] hover:text-[#111816] hover:bg-black/5'
+                                }`}
+                              >
+                                <ChevronDown className="h-4 w-4" />
+                              </button>
+                            )}
+
                             {msg.isDeleted ? (
                               <p className="text-[13px] italic text-[#56635C] flex items-center gap-1.5 px-1">
                                 <Ban className="h-3.5 w-3.5 shrink-0" />
@@ -1506,6 +1945,7 @@ export function UserDashboard({
                                 isMine ? 'text-[#396444]' : 'text-[#738079]'
                               }`}
                             >
+                              {msg.isEdited && !msg.isDeleted && <span className="font-sans italic mr-0.5">edited</span>}
                               <span>{formatClockTime(msg.sentAt)}</span>
                               {isMine && !msg.isDeleted && (
                                 msg.readAt ? (
@@ -1516,6 +1956,48 @@ export function UserDashboard({
                               )}
                             </div>
                           </div>
+
+                          {msgMenuOpen && !msg.isDeleted && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className={`absolute ${
+                                isMine ? 'right-0' : 'left-0'
+                              } top-7 z-30 w-44 rounded-xl bg-white border border-[#E2E8E3] shadow-lg py-1 text-xs font-medium text-[#111816]`}
+                            >
+                              {isMine && mediaType === 'text' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMsgMenuId(null);
+                                    setEditingMessage(msg);
+                                    setDraft(msg.text);
+                                  }}
+                                  className="w-full px-3.5 py-2 flex items-center gap-2 hover:bg-[#F4F6F4] cursor-pointer text-left"
+                                >
+                                  <Pencil className="h-3.5 w-3.5 text-[#56635C]" />
+                                  <span>Edit</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteForMe(msg.messageId)}
+                                className="w-full px-3.5 py-2 flex items-center gap-2 hover:bg-[#F4F6F4] cursor-pointer text-left"
+                              >
+                                <Trash2 className="h-3.5 w-3.5 text-[#56635C]" />
+                                <span>Delete for me</span>
+                              </button>
+                              {isMine && settings.allowMessageDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteForEveryone(msg.messageId)}
+                                  className="w-full px-3.5 py-2 flex items-center gap-2 text-[#DC2626] hover:bg-[#FEF2F2] cursor-pointer text-left"
+                                >
+                                  <Ban className="h-3.5 w-3.5" />
+                                  <span>Delete for everyone</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
                     );
@@ -1524,102 +2006,78 @@ export function UserDashboard({
                 <div ref={endScrollRef} />
               </div>
 
-              {/* Composer with Photo, Video & Voice Note Recording */}
-              <div className="px-2.5 sm:px-4 py-2.5 bg-[#F4F6F4] border-t border-[#E2E8E3] shrink-0">
-                <input
-                  ref={photoInputRef}
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => handleFilePicked(e, 'image')}
-                />
-                <input
-                  ref={videoInputRef}
-                  type="file"
-                  accept="video/*"
-                  className="hidden"
-                  onChange={(e) => handleFilePicked(e, 'video')}
-                />
+              {/* Composer */}
+              <div className="px-2.5 sm:px-4 py-2.5 bg-[#F4F6F4] border-t border-[#E2E8E3] shrink-0 space-y-2">
+                {editingMessage && (
+                  <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-white border border-[#CFE3D6] text-xs text-[#15803D]">
+                    <span className="truncate font-medium">Editing: {editingMessage.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingMessage(null);
+                        setDraft('');
+                      }}
+                      className="text-[#56635C] hover:text-[#111816] cursor-pointer shrink-0"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                <input ref={photoInputRef} type="file" accept="image/*" className="hidden" onChange={(e) => handleFilePicked(e, 'image')} />
+                <input ref={videoInputRef} type="file" accept="video/*" className="hidden" onChange={(e) => handleFilePicked(e, 'video')} />
 
                 {recording ? (
                   <div className="h-11 px-3 rounded-xl bg-[#FEF2F2] border border-[#FECACA] flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2 text-sm font-medium text-[#991B1B]">
                       <span className="h-2.5 w-2.5 rounded-full bg-[#DC2626] animate-pulse" />
-                      <span className="font-mono tabular-nums">
-                        Recording {formatDuration(recordSeconds)}
-                      </span>
+                      <span className="font-mono tabular-nums">Recording {formatDuration(recordSeconds)}</span>
                     </div>
                     <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => stopVoiceRecording(true)}
-                        className="h-8 px-2.5 rounded-lg text-xs font-medium text-[#56635C] hover:bg-white cursor-pointer"
-                      >
+                      <button type="button" onClick={() => stopVoiceRecording(true)} className="h-8 px-2.5 rounded-lg text-xs font-medium text-[#56635C] hover:bg-white cursor-pointer">
                         Cancel
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => stopVoiceRecording(false)}
-                        className="h-8 px-3 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                      >
+                      <button type="button" onClick={() => stopVoiceRecording(false)} className="h-8 px-3 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer">
                         <Square className="h-3 w-3 fill-current" />
                         <span>Send</span>
                       </button>
                     </div>
                   </div>
                 ) : (
-                  <form onSubmit={handleSendMessage} className="flex items-center gap-1.5 sm:gap-2">
-                    <button
-                      type="button"
-                      disabled={uploadingMedia}
-                      onClick={() => photoInputRef.current?.click()}
-                      title="Send photo"
-                      aria-label="Send photo"
-                      className="h-10 w-10 rounded-xl flex items-center justify-center text-[#56635C] hover:text-[#16A34A] hover:bg-white transition-colors cursor-pointer shrink-0 disabled:opacity-50"
-                    >
-                      <ImageIcon className="h-5 w-5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={uploadingMedia}
-                      onClick={() => videoInputRef.current?.click()}
-                      title="Send video"
-                      aria-label="Send video"
-                      className="h-10 w-10 rounded-xl flex items-center justify-center text-[#56635C] hover:text-[#16A34A] hover:bg-white transition-colors cursor-pointer shrink-0 disabled:opacity-50"
-                    >
-                      <Film className="h-5 w-5" />
-                    </button>
+                  <form onSubmit={handleSendOrEditMessage} className="flex items-center gap-1.5 sm:gap-2">
+                    {!editingMessage && (
+                      <>
+                        <button type="button" disabled={uploadingMedia} onClick={() => photoInputRef.current?.click()} title="Send photo" aria-label="Send photo" className="h-10 w-10 rounded-xl flex items-center justify-center text-[#56635C] hover:text-[#16A34A] hover:bg-white transition-colors cursor-pointer shrink-0 disabled:opacity-50">
+                          <ImageIcon className="h-5 w-5" />
+                        </button>
+                        <button type="button" disabled={uploadingMedia} onClick={() => videoInputRef.current?.click()} title="Send video" aria-label="Send video" className="h-10 w-10 rounded-xl flex items-center justify-center text-[#56635C] hover:text-[#16A34A] hover:bg-white transition-colors cursor-pointer shrink-0 disabled:opacity-50">
+                          <Film className="h-5 w-5" />
+                        </button>
+                      </>
+                    )}
 
                     <input
                       type="text"
                       value={draft}
                       onChange={(e) => handleDraftChange(e.target.value)}
                       placeholder={
-                        uploadingMedia ? 'Uploading media...' : `Message ${selectedPeer.name}...`
+                        editingMessage
+                          ? 'Update your message...'
+                          : uploadingMedia
+                            ? 'Uploading media...'
+                            : `Message ${selectedPeer.name}...`
                       }
                       maxLength={2000}
                       disabled={uploadingMedia}
                       className="flex-1 min-w-0 h-11 px-3.5 rounded-xl bg-white border border-[#D4DDD6] text-sm text-[#111816] placeholder:text-[#738079] focus:outline-none focus:border-[#16A34A] transition-colors"
                     />
 
-                    {draft.trim() ? (
-                      <button
-                        type="submit"
-                        disabled={sending || uploadingMedia}
-                        aria-label="Send message"
-                        className="h-11 w-11 rounded-xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-45 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
-                      >
-                        <Send className="h-4 w-4" />
+                    {draft.trim() || editingMessage ? (
+                      <button type="submit" disabled={sending || uploadingMedia || !draft.trim()} aria-label={editingMessage ? 'Save edit' : 'Send message'} className="h-11 w-11 rounded-xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-45 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0">
+                        {editingMessage ? <Check className="h-4 w-4" /> : <Send className="h-4 w-4" />}
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        disabled={uploadingMedia}
-                        onClick={startVoiceRecording}
-                        title="Record voice note"
-                        aria-label="Record voice note"
-                        className="h-11 w-11 rounded-xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-45 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
-                      >
+                      <button type="button" disabled={uploadingMedia} onClick={startVoiceRecording} title="Record voice note" aria-label="Record voice note" className="h-11 w-11 rounded-xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-45 text-white flex items-center justify-center transition-colors cursor-pointer shrink-0">
                         <Mic className="h-4 w-4" />
                       </button>
                     )}
@@ -1631,18 +2089,59 @@ export function UserDashboard({
         </section>
       </div>
 
-      {/* Subtle Toast Notice */}
+      {/* Chat Lock PIN Modal */}
+      {pinModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" role="dialog" aria-modal="true">
+          <div className="w-full max-w-xs bg-white rounded-2xl border border-[#E2E8E3] shadow-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#E2E8E3] flex items-center justify-between">
+              <h2 className="font-display text-sm font-bold flex items-center gap-2">
+                <Lock className="h-4 w-4 text-[#16A34A]" />
+                <span>
+                  {pinModal.mode === 'unlock_tab'
+                    ? 'Unlock Locked Chats'
+                    : pinModal.mode === 'lock_chat'
+                      ? `Lock ${pinModal.peerName}`
+                      : `Unlock ${pinModal.peerName}`}
+                </span>
+              </h2>
+              <button type="button" onClick={() => setPinModal(null)} className="h-7 w-7 rounded-lg flex items-center justify-center hover:bg-[#EEF3EF] cursor-pointer">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handlePinSubmit} className="p-5 space-y-3.5">
+              <p className="text-xs text-[#56635C]">
+                {!user.hasChatLockPin && pinModal.mode === 'lock_chat'
+                  ? 'Set a 4–8 digit PIN to protect your locked chats.'
+                  : 'Enter your Chat Lock PIN.'}
+              </p>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                required
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))}
+                placeholder="4–8 digit PIN"
+                className="w-full h-11 px-4 rounded-xl border border-[#D4DDD6] bg-[#F8FAF8] text-center font-mono text-lg tracking-[0.25em] focus:outline-none focus:border-[#16A34A] focus:bg-white"
+              />
+              {pinError && <p className="text-xs text-[#DC2626]">{pinError}</p>}
+              <button type="submit" className="w-full h-10 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white text-sm font-semibold cursor-pointer">
+                Confirm
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
       {toast && (
-        <div
-          role="status"
-          className="fixed bottom-16 left-1/2 -translate-x-1/2 z-40 rounded-xl bg-[#111816] text-white text-xs font-medium px-4 py-2.5 shadow-lg max-w-[90vw] truncate"
-        >
+        <div role="status" className="fixed bottom-16 left-1/2 -translate-x-1/2 z-40 rounded-xl bg-[#111816] text-white text-xs font-medium px-4 py-2.5 shadow-lg max-w-[90vw] truncate">
           {toast}
         </div>
       )}
 
       {profileOpen && (
         <ProfileModal
+          token={token}
           user={user}
           settings={settings}
           onSave={handleSaveProfile}
@@ -1652,17 +2151,24 @@ export function UserDashboard({
 
       {activeCall && (
         <CallOverlay
+          token={token}
+          ringtoneId={resolveEffectiveRingtone(user.ringtone, settings.defaultRingtone)}
           call={activeCall}
           elapsedSec={callElapsed}
           localStream={localStream}
           remoteStream={remoteStream}
           micMuted={micMuted}
           cameraOff={cameraOff}
+          facingMode={facingMode}
+          speakerMode={speakerMode}
+          networkQuality={networkQuality}
           onAccept={acceptCall}
           onReject={rejectCall}
           onHangup={hangupCall}
           onToggleMic={toggleMic}
           onToggleCamera={toggleCamera}
+          onFlipCamera={flipCamera}
+          onToggleSpeaker={() => setSpeakerMode((m) => (m === 'loud' ? 'normal' : 'loud'))}
         />
       )}
     </div>
