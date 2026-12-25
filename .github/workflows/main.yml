@@ -14,6 +14,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -38,44 +43,38 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Build Web App & Initialize Capacitor Android
+        run: |
+          set -e
+          npm install
+          npm run build
+
+          if [ ! -f "./gradlew" ] && [ ! -f "./android/gradlew" ]; then
+            npm install @capacitor/core @capacitor/cli @capacitor/android
+            if [ ! -f "capacitor.config.json" ] && [ ! -f "capacitor.config.ts" ]; then
+              npx cap init "Premkori" "com.premkori.app" --web-dir=dist
+            fi
+            npx cap add android
+          fi
+          npx cap sync android || true
+
       - name: Grant execute permission & Build Debug APK
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
           ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
         run: |
           set -e
-          echo "=== Checking repository structure ==="
-          ls -la
-          find . -maxdepth 3 -name "gradlew" -o -name "build.gradle*"
-
-          GRADLE_DIR=""
           if [ -f "./gradlew" ]; then
-            GRADLE_DIR="."
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon
           elif [ -f "./android/gradlew" ]; then
-            GRADLE_DIR="./android"
-          fi
-
-          if [ -z "$GRADLE_DIR" ]; then
-            echo "ERROR: No gradlew found. Checking if this is a Capacitor/Node project..."
-            if [ -f "package.json" ] && grep -q "@capacitor/android" package.json; then
-              npm ci || npm install
-              npm run build || true
-              npx cap add android || true
-              if [ -f "./android/gradlew" ]; then
-                GRADLE_DIR="./android"
-              fi
-            fi
-          fi
-
-          if [ -z "$GRADLE_DIR" ]; then
-            echo "ERROR: Still no gradlew found. Commit an Android project with gradlew (or android/gradlew) to build an APK."
+            cd android
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon
+          else
+            echo "ERROR: gradlew still missing!"
             exit 1
           fi
-
-          echo "Using Gradle project at: $GRADLE_DIR"
-          cd "$GRADLE_DIR"
-          chmod +x ./gradlew
-          ./gradlew assembleDebug --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
