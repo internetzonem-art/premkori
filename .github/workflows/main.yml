@@ -1,93 +1,12 @@
-name: Build Android APK
-
-on:
-  push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
-  workflow_dispatch:
-
+name: Build APK
+on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Setup Android SDK (direct)
-        env:
-          ANDROID_HOME: /usr/local/lib/android/sdk
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-        run: |
-          set -e
-          mkdir -p "$ANDROID_HOME/cmdline-tools"
-          curl -sSLo /tmp/cmdtools.zip "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
-          unzip -qo /tmp/cmdtools.zip -d "$ANDROID_HOME/cmdline-tools"
-          rm -rf "$ANDROID_HOME/cmdline-tools/latest"
-          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses || true
-          sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Build Web App & Initialize Capacitor Android
-        run: |
-          set -e
-          npm install --legacy-peer-deps --no-audit --no-fund
-          npm run build
-
-          if [ ! -f "./gradlew" ] && [ ! -f "./android/gradlew" ]; then
-            npm install --legacy-peer-deps --no-audit --no-fund @capacitor/core @capacitor/cli @capacitor/android
-
-            rm -f capacitor.config.ts
-            cat > capacitor.config.json <<'EOF'
-          {
-            "appId": "com.premkori.app",
-            "appName": "Premkori",
-            "webDir": "dist"
-          }
-          EOF
-
-            npx cap add android
-          fi
-
-          rm -f capacitor.config.ts
-          npx cap sync android
-
-      - name: Grant execute permission & Build Debug APK
-        env:
-          ANDROID_HOME: /usr/local/lib/android/sdk
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-        run: |
-          set -e
-          if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleDebug --no-daemon
-          elif [ -f "./android/gradlew" ]; then
-            cd android
-            chmod +x ./gradlew
-            ./gradlew assembleDebug --no-daemon
-          else
-            echo "ERROR: gradlew still missing!"
-            exit 1
-          fi
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-debug-apk
-          path: "**/build/outputs/apk/debug/*.apk"
-          if-no-files-found: error
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - run: chmod +x gradlew && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: app-apk, path: app/build/outputs/apk/debug/*.apk }
